@@ -24,9 +24,11 @@ jobs:
     env:
       APP_KEY: ${{ inputs.app-key }}
       E2E_CLI: ${{ vars.E2E_CLI || '/opt/zimaos-e2e/current/e2e' }}
-      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-1.3.0.wasm' }}
+      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-2.2.0.wasm' }}
       E2E_ENV_FILE: ${{ vars.E2E_ENV_FILE || '/dev/null' }}
       E2E_NODES: ${{ vars.E2E_NODES || '/var/lib/zimaos-e2e/nodes.json' }}
+      E2E_DASHBOARD_RUNS: ${{ vars.E2E_DASHBOARD_RUNS || '/home/runner/e2e-runs' }}
+      E2E_OS_VERSION: ${{ vars.E2E_OS_VERSION || '1.8.0' }}
       CASE_ID: CLI-LIFECYCLE-01
       E2E_CASE_TIMEOUT: 60m
     steps:
@@ -38,12 +40,15 @@ jobs:
           [[ "$APP_KEY" =~ ^app-[0-9a-f]{24}$ ]]
           umask 077
           root=$(mktemp -d "$RUNNER_TEMP/bbot-lifecycle.XXXXXXXX")
-          mkdir "$root/input" "$root/evidence" "$root/plugins"
+          mkdir "$root/input" "$root/plugins"
+          mkdir -p "$E2E_DASHBOARD_RUNS"
           echo "root=$root" >> "$GITHUB_OUTPUT"
-          echo "BBOT_RUN_ROOT=$root" >> "$GITHUB_ENV"
-          echo "E2E_ARTIFACTS=$root/evidence" >> "$GITHUB_ENV"
-          echo "E2E_PLUGINS=$root/plugins" >> "$GITHUB_ENV"
-          echo "E2E_RUN_ID=github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$APP_KEY" >> "$GITHUB_ENV"
+          {
+            echo "BBOT_RUN_ROOT=$root"
+            echo "E2E_ARTIFACTS=$E2E_DASHBOARD_RUNS"
+            echo "E2E_PLUGINS=$root/plugins"
+            echo "E2E_RUN_ID=github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$APP_KEY"
+          } >> "$GITHUB_ENV"
       - name: Download Compose data
         uses: actions/download-artifact@v6
         with:
@@ -69,19 +74,23 @@ jobs:
           export E2E_APP_COMPOSE_BASE64
           E2E_APP_COMPOSE_BASE64=$(base64 -w0 "$BBOT_RUN_ROOT/input/$APP_KEY/compose.yaml")
           "$E2E_CLI" plugin add "$E2E_PLUGIN"
-          "$E2E_CLI" run -suite bbot-cli-install@1.3.0 -id "$CASE_ID" \
-            -gate -lanes 1 -select node=pve -os-version 1.8.0-beta2 \
-            -env "$E2E_ENV_FILE"
+          mkdir -p "$E2E_ARTIFACTS/$E2E_RUN_ID"
+          [[ ! -e "$E2E_ARTIFACTS/$E2E_RUN_ID/events.jsonl" ]]
+          status=0
+          "$E2E_CLI" run -suite bbot-cli-install@2.2.0 -id "$CASE_ID" \
+            -gate -lanes 0 -select '' -os-version "$E2E_OS_VERSION" \
+            -env "$E2E_ENV_FILE" || status=$?
           jq -se --arg id "$CASE_ID" '
             map(select(.type == "case_end")) |
             length == 1 and .[0].case == $id and .[0].verdict == "PASS"
-          ' "$E2E_ARTIFACTS/$E2E_RUN_ID/events.jsonl" >/dev/null
+          ' "$E2E_ARTIFACTS/$E2E_RUN_ID/events.jsonl" >/dev/null || status=1
+          exit "$status"
       - name: Upload lifecycle evidence
         if: ${{ always() && steps.paths.outcome == 'success' }}
         uses: actions/upload-artifact@v6
         with:
           name: app-e2e-evidence-${{ github.run_attempt }}-${{ inputs.app-key }}
-          path: ${{ steps.paths.outputs.root }}/evidence/
+          path: ${{ env.E2E_ARTIFACTS }}/${{ env.E2E_RUN_ID }}/
           if-no-files-found: error
           retention-days: 14
       - name: Clean private directories

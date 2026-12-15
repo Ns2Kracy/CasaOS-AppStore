@@ -170,8 +170,8 @@ def render(apps, jobs, artifacts, run):
     lines = [MARKER, "## Application Lifecycle E2E", "",
              f"Commit: `{run['tested_sha']}` · Run: [#{run['run_number']}]({run['html_url']})",
              f"Conclusion: **{cell(run['conclusion'])}**", "",
-             "Suite: `bbot-cli-install@1.3.0` / `CLI-LIFECYCLE-01` · ZimaOS `1.8.0-beta2`",
-             "Scope: install, runtime stability, available healthchecks, stop, start, restart, uninstall (not business/UI readiness).", "",
+             "Suite: `bbot-cli-install@2.2.0` / `CLI-LIFECYCLE-01` · ZimaOS `1.8.0`",
+             "Scope: install, declared web UI verification & PNG screenshot, stop, start, restart, uninstall.", "",
              "| Application | Result | Evidence |", "| --- | --- | --- |"]
     for app in apps:
         if app["status"] == "DELETED":
@@ -189,7 +189,7 @@ def render(apps, jobs, artifacts, run):
         lines.append(f"| {cell(app['path'])} | {status} | {evidence} |")
     if not apps:
         lines.append("| No changed application Compose | NOT REQUIRED | - |")
-    lines.extend(["", "Healthchecks are optional; containers without them must remain running without restarting for 30 seconds. See job logs for the failing phase.",
+    lines.extend(["", "Readiness requires application status running with completed installation; declared web UI entries are verified in a browser with a PNG screenshot. See job logs for the failing phase.",
                   f"<!-- source-run:{run['id']} attempt:{run['run_attempt']} -->"])
     return "\n".join(lines)
 
