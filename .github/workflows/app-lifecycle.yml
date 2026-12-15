@@ -24,11 +24,16 @@ jobs:
     env:
       APP_KEY: ${{ inputs.app-key }}
       E2E_CLI: ${{ vars.E2E_CLI || '/opt/zimaos-e2e/current/e2e' }}
-      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-2.2.0.wasm' }}
+      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-2.2.1.wasm' }}
       E2E_ENV_FILE: ${{ vars.E2E_ENV_FILE || '/dev/null' }}
       E2E_NODES: ${{ vars.E2E_NODES || '/var/lib/zimaos-e2e/nodes.json' }}
       E2E_DASHBOARD_RUNS: ${{ vars.E2E_DASHBOARD_RUNS || '/home/runner/e2e-runs' }}
       E2E_OS_VERSION: ${{ vars.E2E_OS_VERSION || '1.8.0' }}
+      E2E_REPO: ${{ github.repository }}
+      E2E_TRIGGER: ${{ github.event_name }}
+      E2E_REF: ${{ github.ref }}
+      E2E_COMMIT: ${{ github.sha }}
+      E2E_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       CASE_ID: CLI-LIFECYCLE-01
       E2E_CASE_TIMEOUT: 60m
     steps:
@@ -76,7 +81,7 @@ jobs:
           "$E2E_CLI" plugin add "$E2E_PLUGIN"
           [[ ! -e "$E2E_ARTIFACTS/$E2E_RUN_ID" ]]
           status=0
-          "$E2E_CLI" run -suite bbot-cli-install@2.2.0 -id "$CASE_ID" \
+          "$E2E_CLI" run -suite bbot-cli-install@2.2.1 -id "$CASE_ID" \
             -gate -lanes 0 -select '' -os-version "$E2E_OS_VERSION" \
             -env "$E2E_ENV_FILE" || status=$?
           jq -se --arg id "$CASE_ID" '
