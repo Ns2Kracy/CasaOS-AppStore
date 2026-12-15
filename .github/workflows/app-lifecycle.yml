@@ -74,8 +74,7 @@ jobs:
           export E2E_APP_COMPOSE_BASE64
           E2E_APP_COMPOSE_BASE64=$(base64 -w0 "$BBOT_RUN_ROOT/input/$APP_KEY/compose.yaml")
           "$E2E_CLI" plugin add "$E2E_PLUGIN"
-          mkdir -p "$E2E_ARTIFACTS/$E2E_RUN_ID"
-          [[ ! -e "$E2E_ARTIFACTS/$E2E_RUN_ID/events.jsonl" ]]
+          [[ ! -e "$E2E_ARTIFACTS/$E2E_RUN_ID" ]]
           status=0
           "$E2E_CLI" run -suite bbot-cli-install@2.2.0 -id "$CASE_ID" \
             -gate -lanes 0 -select '' -os-version "$E2E_OS_VERSION" \
