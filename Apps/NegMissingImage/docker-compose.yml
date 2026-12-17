@@ -1,0 +1,27 @@
+name: neg-missing-image
+x-casaos:
+  id: io.zimaos.e2e.neg-missing-image
+  version: "1.0.0"
+  architectures:
+    - amd64
+    - arm64
+  author: ZimaOS E2E
+  developer: ZimaOS E2E
+  category: Utilities
+  main: web
+  title:
+    en_us: E2E Negative Missing Image
+  tagline:
+    en_us: Synthetic negative test referencing a nonexistent image tag.
+  description:
+    en_us: Disposable Compose fixture referencing a nonexistent Docker Hub tag to verify install failure reporting.
+  scheme: http
+  port_map: "80"
+  index: /
+services:
+  web:
+    image: nginx:nonexistent-e2e-tag-999999
+    restart: unless-stopped
+    ports:
+      - target: 80
+        protocol: tcp

@@ -1,0 +1,28 @@
+name: neg-policy-privileged
+x-casaos:
+  id: io.zimaos.e2e.neg-policy-privileged
+  version: "1.0.0"
+  architectures:
+    - amd64
+    - arm64
+  author: ZimaOS E2E
+  developer: ZimaOS E2E
+  category: Utilities
+  main: web
+  title:
+    en_us: E2E Negative Policy Privileged
+  tagline:
+    en_us: Synthetic negative test expecting admission policy rejection.
+  description:
+    en_us: Disposable Compose fixture declaring privileged mode to verify E2E admission policy enforcement.
+  scheme: http
+  port_map: "80"
+  index: /
+services:
+  web:
+    image: nginx:1.28-alpine
+    privileged: true
+    restart: unless-stopped
+    ports:
+      - target: 80
+        protocol: tcp
