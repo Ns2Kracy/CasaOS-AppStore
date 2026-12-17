@@ -170,7 +170,7 @@ def render(apps, jobs, artifacts, run):
     lines = [MARKER, "## Application Lifecycle E2E", "",
              f"Commit: `{run['tested_sha']}` · Run: [#{run['run_number']}]({run['html_url']})",
              f"Conclusion: **{cell(run['conclusion'])}**", "",
-             "Suite: `bbot-cli-install@2.2.1` / `CLI-LIFECYCLE-01` · ZimaOS `1.8.1`",
+             "Suite: `bbot-cli-install@2.2.2` / `CLI-LIFECYCLE-01` · ZimaOS `1.8.1`",
              "Scope: install, declared web UI verification & PNG screenshot, stop, start, restart, uninstall.", "",
              "| Application | Result | Evidence |", "| --- | --- | --- |"]
     for app in apps:
