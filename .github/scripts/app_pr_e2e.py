@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Select PR Compose data and publish reports without executing PR code."""
 
+from datetime import datetime
 import hashlib
+import html
 import io
 import json
 import os
@@ -9,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -18,6 +21,83 @@ API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 MARKER = "<!-- app-pr-e2e-report -->"
 COMPOSE_NAMES = {"docker-compose.yml", "docker-compose.yaml"}
+CASE_ID = "CLI-LIFECYCLE-01"
+MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+MAX_MEMBER_BYTES = 1024 * 1024
+MAX_EVIDENCE_FETCHES = 10
+MAX_COMMENT_CHARS = 48000
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+POLICY_HINTS = {
+    "policy_privileged": "Remove `privileged: true` from service definitions.",
+    "policy_host_namespace": "Avoid `host` or custom values for `network_mode`, `pid`, `ipc`, and `cgroup`.",
+    "policy_docker_socket": "Do not mount `docker.sock`.",
+    "policy_docker_api_socket": "Remove `use_api_socket: true`.",
+    "policy_host_devices": "Remove host `devices:` mappings.",
+    "policy_blocked_capability": "Remove blocked capabilities (`ALL`, `SYS_ADMIN`, `SYS_PTRACE`, `NET_ADMIN`).",
+    "policy_security_profile_disabled": "Remove `unconfined` entries from `security_opt`.",
+    "policy_blocked_bind_mount": "Use absolute bind mount paths without `.` or `..` segments.",
+    "policy_dynamic_mount": "Only `$AppID` / `${AppID}` interpolation is allowed in bind mounts.",
+    "policy_local_image_build": "Use a prebuilt `image` instead of `build:`.",
+    "policy_image_missing": "Declare a static `image` without `$` variable interpolation.",
+    "policy_unsupported_top_level_resource": "Remove unsupported top-level `include`/`configs`/`secrets`/`networks`.",
+    "policy_unsupported_service_resource": "Remove unsupported service-level `extends`/`env_file`/`configs`/`secrets`/`networks`/`profiles`.",
+}
+
+
+def clean_text(value):
+    text = ANSI_RE.sub("", str(value))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return CTRL_RE.sub("", text)
+
+
+def one_line(value, limit=200):
+    text = " ".join(clean_text(value).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def tail_text(value, max_lines=25, max_chars=2000):
+    lines = clean_text(value).splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    truncated = len(lines) > max_lines
+    text = "\n".join(lines[-max_lines:])
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        truncated = True
+    return ("...(truncated)\n" + text) if truncated and text else text
+
+
+def cell(value, limit=180):
+    return html.escape(one_line(value, limit), quote=False).replace("|", "&#124;").replace("`", "&#96;")
+
+
+def code_cell(value, limit=180):
+    return f"<code>{cell(value, limit)}</code>"
+
+
+def fenced(value, lang="text"):
+    text = clean_text(value).rstrip("\n")
+    runs = re.findall(r"`+", text)
+    fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+    return f"{fence}{lang}\n{text}\n{fence}"
+
+
+def esc_cmd_data(value):
+    return clean_text(value).replace("%", "%25").replace("\n", "%0A")
+
+
+def esc_cmd_prop(value):
+    return esc_cmd_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def write_summary(markdown):
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target and markdown:
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(markdown.rstrip() + "\n")
 
 
 def api(path, payload=None, method=None):
@@ -60,6 +140,11 @@ def selected(files):
     return [apps[name] for name in sorted(apps)]
 
 
+def job_label(app_name):
+    label = re.sub(r"[^A-Za-z0-9._-]+", "_", app_name).strip("._-")[:40]
+    return label or "app"
+
+
 def prepare():
     number = os.environ["PR_NUMBER"]
     if not re.fullmatch(r"[1-9][0-9]*", number):
@@ -92,13 +177,14 @@ def prepare():
         (target / "compose.yaml").write_bytes(data)
     manifest = {"pr": int(number), "sha": pr["head"]["sha"], "apps": apps}
     (root / "manifest.json").write_text(json.dumps(manifest))
-    matrix = {"include": [{"key": app["key"]} for app in apps if app["status"] == "PENDING"]}
+    matrix = {"include": [{"key": app["key"], "label": job_label(app["app"])}
+                          for app in apps if app["status"] == "PENDING"]}
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("matrix=" + json.dumps(matrix) + "\n")
         output.write("has-apps=" + str(bool(matrix["include"])).lower() + "\n")
 
 
-def manifest_from_artifact(artifact):
+def download_artifact(artifact, max_bytes=MAX_ARTIFACT_BYTES):
     # Download data only. Never extract archive paths or execute artifact contents.
     class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, request, fp, code, msg, headers, newurl):
@@ -114,14 +200,176 @@ def manifest_from_artifact(artifact):
         headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]},
     )
     with urllib.request.build_opener(ArtifactRedirect()).open(request, timeout=60) as response:
-        data = response.read(16 * 1024 * 1024 + 1)
-    if len(data) > 16 * 1024 * 1024:
-        raise ValueError("Input archive too large for report")
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        matches = [info for info in archive.infolist() if info.filename == "manifest.json"]
-        if len(matches) != 1 or matches[0].file_size > 128 * 1024:
+        data = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Artifact archive exceeds report size limit")
+    return data
+
+
+def read_zip_member(archive, name, max_bytes=MAX_MEMBER_BYTES):
+    matches = [info for info in archive.infolist() if info.filename == name]
+    if len(matches) != 1 or matches[0].file_size > max_bytes:
+        return None
+    return archive.read(matches[0])
+
+
+def manifest_from_artifact(artifact):
+    with zipfile.ZipFile(io.BytesIO(download_artifact(artifact))) as archive:
+        raw = read_zip_member(archive, "manifest.json", max_bytes=128 * 1024)
+        if raw is None:
             raise ValueError("Invalid manifest")
-        return json.loads(archive.read(matches[0]))
+        return json.loads(raw)
+
+
+def validation_from_artifact(artifact):
+    results = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(download_artifact(artifact, max_bytes=4 * 1024 * 1024))) as archive:
+            for info in archive.infolist():
+                if not re.fullmatch(r"app-[0-9a-f]{24}\.json", info.filename) or info.file_size > 128 * 1024:
+                    continue
+                payload = json.loads(archive.read(info))
+                if isinstance(payload, dict) and isinstance(payload.get("errors"), list):
+                    key = info.filename[:-5]
+                    results[key] = [str(err) for err in payload["errors"]]
+    except (urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError, OSError):
+        return {}
+    return results
+
+
+def parse_container_state(raw_stdout):
+    text = raw_stdout.strip()
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        state, idx = decoder.raw_decode(text)
+    except ValueError:
+        return one_line(text, 200)
+    if not isinstance(state, dict):
+        return None
+    rest = text[idx:].strip().split(None, 1)
+    restarts = rest[0] if rest and rest[0].isdigit() else None
+    parts = []
+    if state.get("Status"):
+        parts.append(f"status={state['Status']}")
+    if state.get("ExitCode") is not None:
+        parts.append(f"exit_code={state['ExitCode']}")
+    if restarts is not None:
+        parts.append(f"restarts={restarts}")
+    if state.get("OOMKilled"):
+        parts.append("oom_killed=true")
+    if state.get("Error"):
+        parts.append(f"error={one_line(state['Error'], 120)}")
+    if len(rest) == 2:
+        try:
+            ports = json.loads(rest[1])
+            if isinstance(ports, dict) and ports:
+                mapped = []
+                for cport, binds in sorted(ports.items()):
+                    if isinstance(binds, list) and binds:
+                        hosts = ",".join(str(b.get("HostPort", "")) for b in binds if isinstance(b, dict) and b.get("HostPort"))
+                        if hosts:
+                            mapped.append(f"{cport}->{hosts}")
+                if mapped:
+                    parts.append("ports=" + ",".join(mapped[:4]))
+        except ValueError:
+            pass
+    return ", ".join(parts) if parts else None
+
+
+def parse_evidence_zip(data):
+    info = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        events_raw = read_zip_member(archive, "events.jsonl")
+        if events_raw:
+            for line in events_raw.decode("utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") == "case_end":
+                    info["verdict"] = str(ev.get("verdict") or "")
+                    info["reason"] = str(ev.get("reason") or "")
+                    dt = str(ev.get("dt") or "")
+                    if dt.isdigit():
+                        info["duration_s"] = int(dt)
+        inv_raw = read_zip_member(archive, f"{CASE_ID}/investigation.jsonl")
+        if inv_raw:
+            for line in inv_raw.decode("utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("event") == "scenario":
+                    pf = ev.get("primary_failure") if isinstance(ev.get("primary_failure"), dict) else {}
+                    info["phase"] = str(pf.get("phase") or ev.get("phase") or "")
+                    info["category"] = str(ev.get("error_category") or pf.get("reason") or "")
+        task_raw = read_zip_member(archive, f"{CASE_ID}/install-task.json", max_bytes=128 * 1024)
+        if task_raw:
+            try:
+                task = json.loads(task_raw)
+                diag = task.get("diagnostic") if isinstance(task.get("diagnostic"), dict) else {}
+                if diag.get("category") and not info.get("category"):
+                    info["category"] = str(diag["category"])
+                info["install_state"] = str(task.get("state") or "")
+            except ValueError:
+                pass
+        cleanup_raw = read_zip_member(archive, f"{CASE_ID}/cleanup.json", max_bytes=64 * 1024)
+        if cleanup_raw:
+            try:
+                cleanup = json.loads(cleanup_raw)
+                if isinstance(cleanup, dict):
+                    info["cleanup"] = (f"app_removed={bool(cleanup.get('application_removed'))}, "
+                                       f"files_removed={bool(cleanup.get('private_files_removed'))}")
+            except ValueError:
+                pass
+        diag_raw = read_zip_member(archive, f"{CASE_ID}/failure-diagnostics.json")
+        if diag_raw:
+            try:
+                diag = json.loads(diag_raw)
+                observations = diag.get("observations") if isinstance(diag, dict) else []
+                states, logs = [], []
+                for obs in observations if isinstance(observations, list) else []:
+                    if not isinstance(obs, dict):
+                        continue
+                    kind = obs.get("kind")
+                    stdout = str(obs.get("stdout") or "")
+                    stderr = str(obs.get("stderr") or "")
+                    if kind == "originating_command":
+                        try:
+                            parsed = json.loads(stdout)
+                            if isinstance(parsed, dict) and parsed.get("error"):
+                                info["task_error"] = str(parsed["error"])
+                        except ValueError:
+                            pass
+                        if stderr.strip():
+                            info["command_stderr"] = tail_text(stderr, max_lines=20, max_chars=1500)
+                    elif kind == "container_state" and stdout.strip():
+                        formatted = parse_container_state(stdout)
+                        if formatted:
+                            states.append(formatted)
+                    elif kind == "container_logs" and stdout.strip() and len(logs) < 2:
+                        logs.append(tail_text(stdout, max_lines=25, max_chars=2000))
+                if states:
+                    info["container_states"] = states[:4]
+                if logs:
+                    info["container_logs"] = logs
+            except ValueError:
+                pass
+        category = info.get("category", "")
+        if not any(info.get(k) for k in ("task_error", "command_stderr", "container_logs")) and not category.startswith("policy_"):
+            runlog_raw = read_zip_member(archive, f"{CASE_ID}/run.log", max_bytes=256 * 1024)
+            if runlog_raw:
+                info["run_log_tail"] = tail_text(runlog_raw.decode("utf-8", errors="replace"), max_lines=12, max_chars=1200)
+    return info
+
+
+def evidence_from_artifact(artifact):
+    try:
+        return parse_evidence_zip(download_artifact(artifact))
+    except (urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError, OSError):
+        return {}
 
 
 def validate():
@@ -131,66 +379,255 @@ def validate():
     reports = Path("out/app-e2e-validation")
     reports.mkdir(parents=True, exist_ok=True)
     failed = False
+    summary_rows = []
+    detail_blocks = []
     for app in manifest["apps"]:
         if app["status"] == "DELETED":
             continue
         path = root / app["key"] / "compose.yaml"
-        data = yaml.safe_load(path.read_bytes())
         errors = []
-        if not isinstance(data, dict) or not isinstance(data.get("services"), dict) or not data["services"]:
-            errors.append("Compose must define services")
-        else:
-            for service in data["services"].values():
-                if not isinstance(service, dict):
-                    errors.append("Invalid service")
-                    continue
-                if any(key in service for key in ("build", "env_file", "extends")):
-                    errors.append("Compose must be self-contained (no build/env_file/extends)")
-            if "include" in data:
-                errors.append("Compose include is not supported")
+        line = None
+        data = None
+        try:
+            data = yaml.safe_load(path.read_bytes())
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
+            mark = getattr(exc, "problem_mark", None)
+            problem = getattr(exc, "problem", None) or str(exc)
+            if mark is not None:
+                line = mark.line + 1
+                errors.append(f"Invalid YAML (line {line}, col {mark.column + 1}): {problem}")
+            else:
+                errors.append(f"Invalid YAML: {problem}")
         if not errors:
-            result = subprocess.run(["docker", "compose", "--project-name", "app-e2e", "-f", str(path), "config", "-q"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            if result.returncode:
-                errors.append("docker compose config failed")
-        (reports / (app["key"] + ".json")).write_text(json.dumps({"path": app["path"], "errors": errors}))
+            if not isinstance(data, dict) or not isinstance(data.get("services"), dict) or not data["services"]:
+                errors.append("Compose must define services")
+            else:
+                for svc_name, service in data["services"].items():
+                    if not isinstance(service, dict):
+                        errors.append(f"Invalid service definition: {svc_name}")
+                        continue
+                    bad = [k for k in ("build", "env_file", "extends") if k in service]
+                    if bad:
+                        errors.append(f"Service '{svc_name}' uses unsupported field(s): {', '.join(bad)} (must be self-contained)")
+                if "include" in data:
+                    errors.append("Compose include is not supported")
+        if not errors:
+            try:
+                result = subprocess.run(
+                    ["docker", "compose", "--project-name", "app-e2e", "-f", str(path), "config", "-q"],
+                    capture_output=True, text=True, timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                errors.append("docker compose config timed out after 60s")
+            else:
+                if result.returncode:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    detail = detail.replace(str(path.resolve()), app["path"]).replace(str(path), app["path"])
+                    detail = tail_text(detail, max_lines=15, max_chars=1500)
+                    errors.append(f"docker compose config failed:\n{detail}" if detail else "docker compose config failed")
+        record = {"path": app["path"], "errors": errors}
+        if line is not None:
+            record["line"] = line
+        (reports / (app["key"] + ".json")).write_text(json.dumps(record))
         if errors:
-            print(app["key"] + ": " + "; ".join(errors))
+            first = one_line(errors[0], 300)
+            print(f"FAIL {app['path']}: " + "; ".join(one_line(e, 300) for e in errors))
+            loc = f"file={esc_cmd_prop(app['path'])}" + (f",line={line}" if line else "")
+            print(f"::error {loc}::{esc_cmd_data(first)}")
+            summary_rows.append(f"| {code_cell(app['path'])} | ❌ FAIL | {code_cell(first, 200)} |")
+            detail_blocks.append(f"<details open>\n<summary>{code_cell(app['path'])}</summary>\n\n{fenced(chr(10).join(errors))}\n</details>")
             failed = True
+        else:
+            print(f"PASS {app['path']}")
+            summary_rows.append(f"| {code_cell(app['path'])} | ✅ PASS | - |")
+    summary = ["## Compose Validation", "", "| Application | Result | Error |", "| --- | --- | --- |", *summary_rows]
+    if detail_blocks:
+        summary.extend(["", "### Details", "", *detail_blocks])
+    write_summary("\n".join(summary))
     if failed:
         raise SystemExit("Selected Compose validation failed; no VM tests were started")
 
 
-def cell(value):
-    import html
-    return html.escape(str(value)).replace("|", "&#124;").replace("\n", " ").replace("\r", " ").replace("`", "&#96;")
+def format_duration(seconds):
+    if seconds is None or seconds < 0:
+        return None
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m {seconds % 60}s" if seconds % 60 else f"{seconds // 60}m"
 
 
-def render(apps, jobs, artifacts, run):
+def job_duration_s(job):
+    started, completed = job.get("started_at"), job.get("completed_at")
+    if not started or not completed:
+        return None
+    try:
+        t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(completed.replace("Z", "+00:00"))
+        return max(0, int((t1 - t0).total_seconds()))
+    except ValueError:
+        return None
+
+
+def summarize_failure(ev):
+    category = ev.get("category", "")
+    reason = ev.get("reason", "")
+    if reason.startswith(f"{CASE_ID}: "):
+        reason = reason[len(CASE_ID) + 2:]
+    if ev.get("task_error"):
+        verb = "Install failed" if ev.get("install_state") == "failed" else "Task failed"
+        prefix = f"{verb} ({category}): " if category else f"{verb}: "
+        return prefix + one_line(ev["task_error"], 160)
+    if ev.get("container_states") and category == "application_state_timeout":
+        return f"Did not reach running ({ev['container_states'][0]})"
+    if category in POLICY_HINTS:
+        return f"Policy rejected ({category})"
+    if reason and category and category not in reason and category != "unclassified_failure":
+        return f"{reason} ({category})"
+    return reason or category or "See job logs"
+
+
+def format_detail_block(app_path, status_label, duration, job_url, artifact_url, ev, is_open):
+    tag = "<details open>" if is_open else "<details>"
+    suffix = f" ({duration})" if duration else ""
+    lines = [tag, f"<summary>{code_cell(app_path)} — {html.escape(status_label + suffix)}</summary>", ""]
+    if ev.get("phase"):
+        lines.append(f"- **Phase:** {code_cell(ev['phase'], 200)}")
+    if ev.get("reason"):
+        lines.append(f"- **Reason:** {code_cell(ev['reason'], 300)}")
+    if ev.get("category"):
+        hint = POLICY_HINTS.get(ev["category"])
+        extra = f" — {hint}" if hint else ""
+        lines.append(f"- **Category:** {code_cell(ev['category'], 120)}{extra}")
+    if ev.get("container_states"):
+        lines.append(f"- **Container:** {code_cell(' | '.join(ev['container_states']), 300)}")
+    if ev.get("cleanup"):
+        lines.append(f"- **Cleanup:** {code_cell(ev['cleanup'], 120)}")
+    links = []
+    if job_url:
+        links.append(f"[View job log]({job_url})")
+    if artifact_url:
+        links.append(f"[Download artifact]({artifact_url})")
+    if links:
+        lines.append("- **Links:** " + " · ".join(links))
+    if ev.get("task_error"):
+        lines.extend(["", "**Task error:**", fenced(tail_text(ev["task_error"], max_lines=15, max_chars=1500))])
+    elif ev.get("command_stderr"):
+        lines.extend(["", "**Command stderr:**", fenced(ev["command_stderr"])])
+    for idx, log in enumerate(ev.get("container_logs", []), start=1):
+        heading = "**Container logs (tail):**" if len(ev["container_logs"]) == 1 else f"**Container logs #{idx} (tail):**"
+        lines.extend(["", heading, fenced(log)])
+    if ev.get("run_log_tail"):
+        lines.extend(["", "**Step trace (tail):**", fenced(ev["run_log_tail"])])
+    if not any(ev.get(k) for k in ("phase", "reason", "category", "task_error", "command_stderr", "container_logs", "run_log_tail")):
+        lines.extend(["", "_No structured diagnostics found in artifact; check the job log._"])
+    lines.append("</details>")
+    return "\n".join(lines)
+
+
+def render(apps, jobs, artifacts, run, validation=None, evidences=None):
+    validation = validation or {}
+    evidences = evidences or {}
+    validate_job = next((j for j in jobs if j.get("name") == "validate"), None)
+    prepare_job = next((j for j in jobs if j.get("name") == "prepare"), None)
+    validate_failed = validate_job is not None and validate_job.get("conclusion") in {"failure", "timed_out", "cancelled"}
+    lifecycle_skipped = any(j.get("name", "").startswith("E2E ") and "matrix." in j["name"] and j.get("conclusion") == "skipped" for j in jobs)
+    val_artifacts = [a for a in artifacts if a["name"] == f"app-e2e-validation-{run['run_attempt']}" and not a["expired"]]
+    val_artifact_url = f"{run['html_url']}/artifacts/{val_artifacts[0]['id']}" if len(val_artifacts) == 1 else None
+    val_job_url = validate_job.get("html_url") if validate_job else None
+
+    conclusion_badge = {"success": "✅ success", "failure": "❌ failure",
+                        "cancelled": "⏹️ cancelled", "timed_out": "⏱️ timed_out"}.get(run["conclusion"], cell(run["conclusion"]))
     lines = [MARKER, "## Application Lifecycle E2E", "",
              f"Commit: `{run['tested_sha']}` · Run: [#{run['run_number']}]({run['html_url']})",
-             f"Conclusion: **{cell(run['conclusion'])}**", "",
-             "Suite: `bbot-cli-install@2.2.2` / `CLI-LIFECYCLE-01` · ZimaOS `1.8.1`",
-             "Scope: install, declared web UI verification & PNG screenshot, stop, start, restart, uninstall.", "",
-             "| Application | Result | Evidence |", "| --- | --- | --- |"]
+             f"Conclusion: **{conclusion_badge}**", "",
+             f"Suite: `bbot-cli-install@2.2.3` / `{CASE_ID}` · ZimaOS `1.8.1`", "",
+             "| Application | Result | Phase | Summary | Links |",
+             "| --- | --- | --- | --- | --- |"]
+
+    raw_details = []
     for app in apps:
         if app["status"] == "DELETED":
-            status, evidence = "DELETED (not tested)", "-"
+            lines.append(f"| {code_cell(app['path'])} | DELETED | - | Not tested | - |")
+            continue
+        matches = [j for j in jobs if f"({app['key']}) / " in j["name"] or f"E2E {app['key']} / " in j["name"]]
+        evidence_name = f"app-e2e-evidence-{run['run_attempt']}-{app['key']}"
+        found = [a for a in artifacts if a["name"] == evidence_name and not a["expired"]]
+        artifact_url = f"{run['html_url']}/artifacts/{found[0]['id']}" if len(found) == 1 else None
+
+        if len(matches) == 1:
+            job = matches[0]
+            conclusion = job["conclusion"]
+            job_url = job.get("html_url")
+            ev = evidences.get(app["key"], {})
+            dur = format_duration(ev.get("duration_s") if "duration_s" in ev else job_duration_s(job))
+            status = {"success": "✅ PASS", "failure": "❌ FAIL", "cancelled": "⏹️ CANCELLED",
+                      "skipped": "⏭️ BLOCKED / SKIPPED", "timed_out": "⏱️ TIMEOUT"}.get(conclusion, "⚠️ ERROR")
+            if conclusion == "success" and artifact_url is None:
+                status = "⚠️ ERROR (missing evidence)"
+            links = ([f"[Log]({job_url})"] if job_url else []) + ([f"[Artifact]({artifact_url})"] if artifact_url else [])
+            link_text = " · ".join(links) if links else "Unavailable"
+            if conclusion == "success" and artifact_url is not None:
+                summary = f"Passed ({dur})" if dur else "Passed"
+                lines.append(f"| {code_cell(app['path'])} | {status} | - | {cell(summary)} | {link_text} |")
+            else:
+                phase = ev.get("phase") or "-"
+                summary = summarize_failure(ev) if ev else (f"Job {conclusion}" if conclusion else "See job logs")
+                lines.append(f"| {code_cell(app['path'])} | {status} | {code_cell(phase, 80) if phase != '-' else '-'} | {code_cell(summary, 180)} | {link_text} |")
+                if conclusion in {"failure", "timed_out"} or (conclusion == "success" and artifact_url is None):
+                    raw_details.append(("lifecycle", app["path"], status, dur, job_url, artifact_url, ev))
+        elif len(matches) == 0 and (validate_failed or lifecycle_skipped):
+            errs = validation.get(app["key"])
+            links = ([f"[Validate Log]({val_job_url})"] if val_job_url else []) + ([f"[Validation]({val_artifact_url})"] if val_artifact_url else [])
+            link_text = " · ".join(links) if links else "-"
+            if errs:
+                first = one_line(errs[0], 160)
+                if len(errs) > 1:
+                    first += f" (+{len(errs) - 1} more)"
+                lines.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | {code_cell(first, 180)} | {link_text} |")
+                raw_details.append(("validate", app["path"], errs, val_job_url, val_artifact_url))
+            elif errs == []:
+                lines.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | `validate` | Skipped: another app failed validation | {link_text} |")
+            elif validate_failed:
+                lines.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | Validation failed without per-app report | {link_text} |")
+            else:
+                prep_link = f"[Prepare Log]({prepare_job['html_url']})" if prepare_job and prepare_job.get("html_url") else link_text
+                lines.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | - | Skipped before E2E | {prep_link} |")
         else:
-            matches = [job for job in jobs if f"E2E {app['key']} / " in job["name"]]
-            evidence_name = f"app-e2e-evidence-{run['run_attempt']}-{app['key']}"
-            found = [a for a in artifacts if a["name"] == evidence_name and not a["expired"]]
-            conclusion = matches[0]["conclusion"] if len(matches) == 1 else None
-            status = {"success": "PASS", "failure": "FAIL / ERROR", "cancelled": "CANCELLED",
-                      "skipped": "BLOCKED / SKIPPED", "timed_out": "TIMEOUT"}.get(conclusion, "ERROR (missing/ambiguous job)")
-            if conclusion == "success" and len(found) != 1:
-                status = "ERROR (missing evidence)"
-            evidence = f"[Artifact]({run['html_url']}/artifacts/{found[0]['id']})" if len(found) == 1 else "Unavailable"
-        lines.append(f"| {cell(app['path'])} | {status} | {evidence} |")
+            lines.append(f"| {code_cell(app['path'])} | ⚠️ ERROR (missing/ambiguous job) | - | Inspect workflow run | Unavailable |")
+
     if not apps:
-        lines.append("| No changed application Compose | NOT REQUIRED | - |")
-    lines.extend(["", "Readiness requires application status running with completed installation; declared web UI entries are verified in a browser with a PNG screenshot. See job logs for the failing phase.",
-                  f"<!-- source-run:{run['id']} attempt:{run['run_attempt']} -->"])
+        lines.append("| No changed application Compose | NOT REQUIRED | - | - | - |")
+
+    footer = [f"<!-- source-run:{run['id']} attempt:{run['run_attempt']} -->"]
+    if raw_details:
+        lines.extend(["", "### Failure Details", ""])
+        is_open = len(raw_details) <= 3
+        omitted = 0
+        for item in raw_details:
+            if item[0] == "validate":
+                _, app_path, errs, job_url, art_url = item
+                tag = "<details open>" if is_open else "<details>"
+                links = ([f"[View validate log]({job_url})"] if job_url else []) + ([f"[Download validation artifact]({art_url})"] if art_url else [])
+                block_lines = [tag, f"<summary>{code_cell(app_path)} — ❌ VALIDATE FAILED</summary>", ""]
+                if links:
+                    block_lines.append("- **Links:** " + " · ".join(links))
+                    block_lines.append("")
+                block_lines.append(fenced("\n".join(errs)))
+                block_lines.append("</details>")
+                block = "\n".join(block_lines)
+            else:
+                _, app_path, status, dur, job_url, art_url, ev = item
+                block = format_detail_block(app_path, status, dur, job_url, art_url, ev, is_open)
+            projected = sum(len(line) + 1 for line in lines) + len(block) + sum(len(line) + 1 for line in footer) + 200
+            if projected > MAX_COMMENT_CHARS:
+                omitted += 1
+                continue
+            lines.extend([block, ""])
+        if omitted:
+            lines.append(f"_{omitted} additional failure detail block(s) omitted due to GitHub comment size limit; see job summaries and artifacts._")
+            lines.append("")
+
+    lines.extend(footer)
     return "\n".join(lines)
 
 
@@ -202,7 +639,7 @@ def report():
     if run["event"] not in {"pull_request", "workflow_dispatch"}:
         raise ValueError("Unexpected source event")
     artifacts = api(f"/repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
-    # At most 100 apps plus manifest; do not silently truncate.
+    # At most 100 apps plus manifest/inputs/validation; fetch second page if full.
     if len(artifacts) == 100:
         artifacts += api(f"/repos/{REPO}/actions/runs/{run['id']}/artifacts?per_page=100&page=2")["artifacts"]
     inputs = [a for a in artifacts if a["name"] == f"app-e2e-manifest-{run['run_attempt']}"]
@@ -237,7 +674,30 @@ def report():
         jobs.extend(batch)
         if len(batch) < 100:
             break
-    body = render(apps, jobs, artifacts, run)
+
+    validation = {}
+    validate_job = next((j for j in jobs if j.get("name") == "validate"), None)
+    if validate_job and validate_job.get("conclusion") not in {"success", "skipped", None}:
+        val_artifacts = [a for a in artifacts if a["name"] == f"app-e2e-validation-{run['run_attempt']}" and not a["expired"]]
+        if len(val_artifacts) == 1:
+            validation = validation_from_artifact(val_artifacts[0])
+
+    evidences = {}
+    fetched = 0
+    for app in apps:
+        if app["status"] == "DELETED" or fetched >= MAX_EVIDENCE_FETCHES:
+            continue
+        matches = [j for j in jobs if f"({app['key']}) / " in j["name"] or f"E2E {app['key']} / " in j["name"]]
+        if len(matches) != 1 or matches[0].get("conclusion") not in {"failure", "timed_out"}:
+            continue
+        evidence_name = f"app-e2e-evidence-{run['run_attempt']}-{app['key']}"
+        found = [a for a in artifacts if a["name"] == evidence_name and not a["expired"]]
+        if len(found) == 1:
+            evidences[app["key"]] = evidence_from_artifact(found[0])
+            fetched += 1
+
+    body = render(apps, jobs, artifacts, run, validation=validation, evidences=evidences)
+    write_summary(body)
     comments = pages(f"/repos/{REPO}/issues/{number}/comments")
     existing = [c for c in comments if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith(MARKER)]
     # Recheck after all network reads, immediately before the write.

@@ -24,7 +24,7 @@ jobs:
     env:
       APP_KEY: ${{ inputs.app-key }}
       E2E_CLI: ${{ vars.E2E_CLI || '/opt/zimaos-e2e/current/e2e' }}
-      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-2.2.2.wasm' }}
+      E2E_PLUGIN: ${{ vars.E2E_LIFECYCLE_PLUGIN || '/opt/bbot/bbot-cli-install-2.2.3.wasm' }}
       E2E_ENV_FILE: ${{ vars.E2E_ENV_FILE || '/dev/null' }}
       E2E_NODES: ${{ vars.E2E_NODES || '/var/lib/zimaos-e2e/nodes.json' }}
       E2E_DASHBOARD_RUNS: ${{ vars.E2E_DASHBOARD_RUNS || '/home/runner/e2e-runs' }}
@@ -82,7 +82,7 @@ jobs:
           "$E2E_CLI" plugin add "$E2E_PLUGIN"
           [[ ! -e "$E2E_ARTIFACTS/$E2E_RUN_ID" ]]
           status=0
-          "$E2E_CLI" run -suite bbot-cli-install@2.2.2 -id "$CASE_ID" \
+          "$E2E_CLI" run -suite bbot-cli-install@2.2.3 -id "$CASE_ID" \
             -gate -lanes 0 -select '' -os-version "$E2E_OS_VERSION" \
             -env "$E2E_ENV_FILE" || status=$?
           jq -se --arg id "$CASE_ID" '
@@ -90,6 +90,191 @@ jobs:
             length == 1 and .[0].case == $id and .[0].verdict == "PASS"
           ' "$E2E_ARTIFACTS/$E2E_RUN_ID/events.jsonl" >/dev/null || status=1
           exit "$status"
+      - name: Publish step summary and diagnostics
+        if: ${{ always() && steps.paths.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import secrets
+
+          ansi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+          ctrl = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+          def clean(v):
+              return ctrl.sub("", ansi.sub("", str(v))).replace("\r\n", "\n").replace("\r", "\n")
+
+          def one_line(v, limit=240):
+              t = " ".join(clean(v).split())
+              return t if len(t) <= limit else t[: limit - 3] + "..."
+
+          def tail(v, max_lines=30, max_chars=4000):
+              lines = clean(v).splitlines()
+              while lines and not lines[-1].strip():
+                  lines.pop()
+              cut = len(lines) > max_lines
+              text = "\n".join(lines[-max_lines:])
+              if len(text) > max_chars:
+                  text = text[-max_chars:]
+                  cut = True
+              return ("...(truncated)\n" + text) if cut and text else text
+
+          def fenced(v):
+              text = clean(v).rstrip("\n")
+              runs = re.findall(r"`+", text)
+              fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+              return f"{fence}text\n{text}\n{fence}"
+
+          def esc_data(v):
+              return clean(v).replace("%", "%25").replace("\n", "%0A")
+
+          def esc_prop(v):
+              return esc_data(v).replace(":", "%3A").replace(",", "%2C")
+
+          run_dir = Path(os.environ["E2E_ARTIFACTS"]) / os.environ["E2E_RUN_ID"]
+          case_id = os.environ["CASE_ID"]
+          case_dir = run_dir / case_id
+          app_key = os.environ["APP_KEY"]
+          app_path = app_key
+          manifest_file = Path(os.environ["BBOT_RUN_ROOT"]) / "input" / "manifest.json"
+          if manifest_file.is_file():
+              manifest = json.loads(manifest_file.read_text(encoding="utf-8", errors="replace"))
+              for item in manifest.get("apps", []):
+                  if item.get("key") == app_key and item.get("path"):
+                      app_path = str(item["path"])
+                      break
+
+          verdict, reason, dt, phase, category, cleanup = "MISSING", "", "", "", "", ""
+          events_file = run_dir / "events.jsonl"
+          if events_file.is_file():
+              for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                  try:
+                      ev = json.loads(line)
+                  except ValueError:
+                      continue
+                  if isinstance(ev, dict) and ev.get("type") == "case_end":
+                      verdict = str(ev.get("verdict") or "UNKNOWN")
+                      reason = str(ev.get("reason") or "")
+                      dt = str(ev.get("dt") or "")
+
+          inv_file = case_dir / "investigation.jsonl"
+          if inv_file.is_file():
+              for line in inv_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                  try:
+                      ev = json.loads(line)
+                  except ValueError:
+                      continue
+                  if isinstance(ev, dict) and ev.get("event") == "scenario":
+                      pf = ev.get("primary_failure") if isinstance(ev.get("primary_failure"), dict) else {}
+                      phase = str(pf.get("phase") or ev.get("phase") or "")
+                      category = str(ev.get("error_category") or pf.get("reason") or "")
+
+          cleanup_file = case_dir / "cleanup.json"
+          if cleanup_file.is_file():
+              c = json.loads(cleanup_file.read_text(encoding="utf-8", errors="replace"))
+              cleanup = f"app_removed={bool(c.get('application_removed'))}, files_removed={bool(c.get('private_files_removed'))}"
+
+          task_error, cmd_stderr, states, logs = "", "", [], []
+          diag_file = case_dir / "failure-diagnostics.json"
+          if diag_file.is_file():
+              diag = json.loads(diag_file.read_text(encoding="utf-8", errors="replace"))
+              for obs in diag.get("observations", []):
+                  if not isinstance(obs, dict):
+                      continue
+                  kind = obs.get("kind")
+                  out, err = str(obs.get("stdout") or ""), str(obs.get("stderr") or "")
+                  if kind == "originating_command":
+                      try:
+                          parsed = json.loads(out)
+                          if isinstance(parsed, dict) and parsed.get("error"):
+                              task_error = str(parsed["error"])
+                      except ValueError:
+                          pass
+                      if err.strip():
+                          cmd_stderr = tail(err, 25, 2500)
+                  elif kind == "container_state" and out.strip():
+                      try:
+                          st, idx = json.JSONDecoder().raw_decode(out.strip())
+                          rest = out.strip()[idx:].strip().split(None, 1)
+                          restarts = rest[0] if rest and rest[0].isdigit() else "?"
+                          parts = [f"status={st.get('Status')}", f"exit_code={st.get('ExitCode')}", f"restarts={restarts}"]
+                          if st.get("OOMKilled"):
+                              parts.append("oom_killed=true")
+                          if st.get("Error"):
+                              parts.append(f"error={one_line(st['Error'], 120)}")
+                          states.append(", ".join(parts))
+                      except ValueError:
+                          states.append(one_line(out, 200))
+                  elif kind == "container_logs" and out.strip() and len(logs) < 2:
+                      logs.append(tail(out, 40, 4000))
+
+          def code(v, limit=240):
+              return f"<code>{html.escape(one_line(v, limit), quote=False)}</code>"
+
+          badge = "✅ PASS" if verdict == "PASS" else f"❌ {verdict}"
+          md = [f"### {badge} — {code(app_path, 160)}", ""]
+          md.append(f"- **Run ID:** {code(os.environ['E2E_RUN_ID'], 120)}" + (f" · **Duration:** {code(dt + 's', 32)}" if dt else ""))
+          if phase:
+              md.append(f"- **Phase:** {code(phase, 200)}")
+          if reason:
+              md.append(f"- **Reason:** {code(reason, 300)}")
+          if category:
+              md.append(f"- **Category:** {code(category, 120)}")
+          if states:
+              md.append(f"- **Container:** {code(' | '.join(states), 300)}")
+          if cleanup:
+              md.append(f"- **Cleanup:** {code(cleanup, 120)}")
+          if task_error:
+              md.extend(["", "#### Task error", fenced(tail(task_error, 20, 2500))])
+          elif cmd_stderr:
+              md.extend(["", "#### Command stderr", fenced(cmd_stderr)])
+          for i, log in enumerate(logs, start=1):
+              title = "#### Container logs (tail)" if len(logs) == 1 else f"#### Container logs #{i} (tail)"
+              md.extend(["", title, fenced(log)])
+          if verdict != "PASS" and not any((task_error, cmd_stderr, logs)) and not category.startswith("policy_"):
+              runlog = case_dir / "run.log"
+              if runlog.is_file():
+                  md.extend(["", "#### Step trace (tail)", fenced(tail(runlog.read_text(encoding="utf-8", errors="replace"), 20, 2500))])
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as handle:
+                  handle.write("\n".join(md) + "\n")
+
+          if verdict != "PASS":
+              token = secrets.token_hex(16)
+              print(f"::group::Failure diagnostics ({esc_data(one_line(app_path, 120))})")
+              print(f"::stop-commands::{token}")
+              print(f"app: {one_line(app_path, 200)}")
+              print(f"verdict: {verdict}" + (f" ({dt}s)" if dt else ""))
+              if phase:
+                  print(f"phase: {one_line(phase, 200)}")
+              if category:
+                  print(f"category: {one_line(category, 120)}")
+              if reason:
+                  print(f"reason: {one_line(reason, 300)}")
+              if states:
+                  print("container: " + " | ".join(states))
+              if task_error:
+                  print("\n--- task error ---\n" + tail(task_error, 20, 2500))
+              elif cmd_stderr:
+                  print("\n--- command stderr ---\n" + cmd_stderr)
+              for i, log in enumerate(logs, start=1):
+                  print(f"\n--- container logs #{i} (tail) ---\n" + log)
+              print(f"::{token}::")
+              print("::endgroup::")
+              headline = one_line(task_error or reason or f"E2E exited with verdict {verdict}", 300)
+              if phase and not task_error:
+                  headline = f"{one_line(phase, 100)}: {headline}"
+              loc = f"file={esc_prop(app_path)}" if app_path.startswith("Apps/") else ""
+              prefix = f"::error {loc}::" if loc else "::error::"
+              print(prefix + esc_data(headline))
+          PY
       - name: Upload lifecycle evidence
         if: ${{ always() && steps.paths.outcome == 'success' }}
         uses: actions/upload-artifact@v6
