@@ -1,0 +1,6 @@
+name: neg-compose-bad-config
+services:
+  web:
+    image: nginx:1.28-alpine
+    ports:
+      - "abc:def"

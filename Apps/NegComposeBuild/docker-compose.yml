@@ -1,0 +1,5 @@
+name: neg-compose-build
+services:
+  web:
+    build: .
+    image: nginx:1.28-alpine
