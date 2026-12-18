@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Select PR Compose data and publish reports without executing PR code."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import io
@@ -26,6 +26,13 @@ MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 MAX_MEMBER_BYTES = 1024 * 1024
 MAX_EVIDENCE_FETCHES = 10
 MAX_COMMENT_CHARS = 48000
+SCREENSHOT_TAG = "e2e-screenshots"
+MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+MAX_SCREENSHOT_UPLOADS = 10
+SCREENSHOT_RETENTION_DAYS = 14
+SCREENSHOT_MAX_ASSETS = 300
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+SCREENSHOT_NAME_RE = re.compile(r"^pr-\d+-app-[0-9a-f]{24}-(\d+)-(\d+)\.png$")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -268,7 +275,7 @@ def parse_container_state(raw_stdout):
                 mapped = []
                 for cport, binds in sorted(ports.items()):
                     if isinstance(binds, list) and binds:
-                        hosts = ",".join(str(b.get("HostPort", "")) for b in binds if isinstance(b, dict) and b.get("HostPort"))
+                        hosts = ",".join(dict.fromkeys(str(b.get("HostPort", "")) for b in binds if isinstance(b, dict) and b.get("HostPort")))
                         if hosts:
                             mapped.append(f"{cport}->{hosts}")
                 if mapped:
@@ -301,10 +308,13 @@ def parse_evidence_zip(data):
                     ev = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(ev, dict) and ev.get("event") == "scenario":
-                    pf = ev.get("primary_failure") if isinstance(ev.get("primary_failure"), dict) else {}
-                    info["phase"] = str(pf.get("phase") or ev.get("phase") or "")
-                    info["category"] = str(ev.get("error_category") or pf.get("reason") or "")
+                if isinstance(ev, dict):
+                    if ev.get("event") == "browser_navigation" or (ev.get("event") == "browser_verification" and ev.get("status") in {"passed", "failed"}):
+                        info["browser_navigated"] = True
+                    if ev.get("event") == "scenario":
+                        pf = ev.get("primary_failure") if isinstance(ev.get("primary_failure"), dict) else {}
+                        info["phase"] = str(pf.get("phase") or ev.get("phase") or "")
+                        info["category"] = str(ev.get("error_category") or pf.get("reason") or "")
         task_raw = read_zip_member(archive, f"{CASE_ID}/install-task.json", max_bytes=128 * 1024)
         if task_raw:
             try:
@@ -357,6 +367,12 @@ def parse_evidence_zip(data):
                     info["container_logs"] = logs
             except ValueError:
                 pass
+        if info.get("browser_navigated"):
+            for candidate in (f"{CASE_ID}/application-browser.png", f"{CASE_ID}/resource-1.png"):
+                png = read_zip_member(archive, candidate, max_bytes=MAX_SCREENSHOT_BYTES)
+                if png and png.startswith(PNG_MAGIC):
+                    info["screenshot_png"] = png
+                    break
         category = info.get("category", "")
         if not any(info.get(k) for k in ("task_error", "command_stderr", "container_logs")) and not category.startswith("policy_"):
             runlog_raw = read_zip_member(archive, f"{CASE_ID}/run.log", max_bytes=256 * 1024)
@@ -370,6 +386,123 @@ def evidence_from_artifact(artifact):
         return parse_evidence_zip(download_artifact(artifact))
     except (urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError, OSError):
         return {}
+
+
+def pass_screenshot_from_artifact(artifact):
+    if artifact.get("size_in_bytes", 0) > MAX_ARTIFACT_BYTES:
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(download_artifact(artifact))) as archive:
+            png = read_zip_member(archive, f"{CASE_ID}/application-browser.png", max_bytes=MAX_SCREENSHOT_BYTES)
+            return png if png and png.startswith(PNG_MAGIC) else None
+    except (urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError, OSError):
+        return None
+
+
+def ensure_screenshot_release(default_branch):
+    try:
+        return api(f"/repos/{REPO}/releases/tags/{urllib.parse.quote(SCREENSHOT_TAG, safe='')}")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    payload = {
+        "tag_name": SCREENSHOT_TAG,
+        "target_commitish": default_branch,
+        "name": "E2E Screenshots (auto-managed)",
+        "body": "Auto-managed browser screenshots embedded in Application PR E2E comments. Old assets are pruned automatically.",
+        "draft": False,
+        "prerelease": True,
+        "generate_release_notes": False,
+    }
+    try:
+        return api(f"/repos/{REPO}/releases", payload, method="POST")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 422:
+            return api(f"/repos/{REPO}/releases/tags/{urllib.parse.quote(SCREENSHOT_TAG, safe='')}")
+        raise
+
+
+def delete_release_asset(asset_id):
+    request = urllib.request.Request(
+        API + f"/repos/{REPO}/releases/assets/{asset_id}",
+        headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                 "Accept": "application/vnd.github+json"},
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30):
+            pass
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+
+
+def publish_screenshots(pr_number, run, pending_pngs):
+    if not pending_pngs or run["repository"].get("private"):
+        return {}
+    urls = {}
+    try:
+        release = ensure_screenshot_release(run["repository"]["default_branch"])
+        release_id = release["id"]
+        upload_base = release["upload_url"].split("{", 1)[0]
+        if urllib.parse.urlparse(upload_base).scheme != "https":
+            raise ValueError("Release upload URL must use HTTPS")
+        existing = pages(f"/repos/{REPO}/releases/{release_id}/assets")
+        for key, png in list(pending_pngs.items())[:MAX_SCREENSHOT_UPLOADS]:
+            name = f"pr-{pr_number}-{key}-{run['id']}-{run['run_attempt']}.png"
+            for old in existing:
+                if old.get("name") == name:
+                    delete_release_asset(old["id"])
+            request = urllib.request.Request(
+                f"{upload_base}?name={urllib.parse.quote(name)}",
+                data=png,
+                headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                         "Accept": "application/vnd.github+json",
+                         "Content-Type": "image/png",
+                         "Content-Length": str(len(png))},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                uploaded = json.load(response)
+            dl_url = uploaded.get("browser_download_url", "")
+            if urllib.parse.urlparse(dl_url).scheme == "https":
+                urls[key] = dl_url
+                prefix = f"pr-{pr_number}-{key}-"
+                current_ver = (int(run["id"]), int(run["run_attempt"]))
+                kept_existing = []
+                for old in existing:
+                    old_name = str(old.get("name", ""))
+                    if old.get("id") != uploaded.get("id") and old_name.startswith(prefix) and old_name != name:
+                        match = SCREENSHOT_NAME_RE.fullmatch(old_name)
+                        if match and (int(match[1]), int(match[2])) > current_ver:
+                            kept_existing.append(old)
+                            continue
+                        delete_release_asset(old["id"])
+                    elif old_name != name:
+                        kept_existing.append(old)
+                existing = kept_existing
+                existing.append(uploaded)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=SCREENSHOT_RETENTION_DAYS)
+        managed = [a for a in existing if SCREENSHOT_NAME_RE.fullmatch(str(a.get("name", "")))]
+        kept = []
+        for asset in managed:
+            created = asset.get("created_at") or ""
+            try:
+                ts = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            except ValueError:
+                kept.append(asset)
+                continue
+            if ts < cutoff:
+                delete_release_asset(asset["id"])
+            else:
+                kept.append(asset)
+        if len(kept) > SCREENSHOT_MAX_ASSETS:
+            kept.sort(key=lambda a: a.get("created_at") or "")
+            for asset in kept[:-SCREENSHOT_MAX_ASSETS]:
+                delete_release_asset(asset["id"])
+    except (urllib.error.URLError, ValueError, KeyError, OSError) as exc:
+        print(f"Warning: skipping screenshot upload/prune: {one_line(exc, 200)}")
+    return urls
 
 
 def validate():
@@ -486,7 +619,7 @@ def summarize_failure(ev):
     return reason or category or "See job logs"
 
 
-def format_detail_block(app_path, status_label, duration, job_url, artifact_url, ev, is_open):
+def format_detail_block(app_path, app_name, status_label, duration, job_url, artifact_url, screenshot_url, ev, is_open):
     tag = "<details open>" if is_open else "<details>"
     suffix = f" ({duration})" if duration else ""
     lines = [tag, f"<summary>{code_cell(app_path)} — {html.escape(status_label + suffix)}</summary>", ""]
@@ -516,17 +649,21 @@ def format_detail_block(app_path, status_label, duration, job_url, artifact_url,
     for idx, log in enumerate(ev.get("container_logs", []), start=1):
         heading = "**Container logs (tail):**" if len(ev["container_logs"]) == 1 else f"**Container logs #{idx} (tail):**"
         lines.extend(["", heading, fenced(log)])
+    if screenshot_url:
+        alt = cell(f"{app_name} browser screenshot", 100).replace("[", "").replace("]", "")
+        lines.extend(["", "**Browser screenshot:**", "", f"![{alt}]({screenshot_url})"])
     if ev.get("run_log_tail"):
         lines.extend(["", "**Step trace (tail):**", fenced(ev["run_log_tail"])])
-    if not any(ev.get(k) for k in ("phase", "reason", "category", "task_error", "command_stderr", "container_logs", "run_log_tail")):
+    if not any(ev.get(k) for k in ("phase", "reason", "category", "task_error", "command_stderr", "container_logs", "run_log_tail")) and not screenshot_url:
         lines.extend(["", "_No structured diagnostics found in artifact; check the job log._"])
     lines.append("</details>")
     return "\n".join(lines)
 
 
-def render(apps, jobs, artifacts, run, validation=None, evidences=None):
+def render(apps, jobs, artifacts, run, validation=None, evidences=None, screenshots=None):
     validation = validation or {}
     evidences = evidences or {}
+    screenshots = screenshots or {}
     validate_job = next((j for j in jobs if j.get("name") == "validate"), None)
     prepare_job = next((j for j in jobs if j.get("name") == "prepare"), None)
     validate_failed = validate_job is not None and validate_job.get("conclusion") in {"failure", "timed_out", "cancelled"}
@@ -545,6 +682,7 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None):
              "| --- | --- | --- | --- | --- |"]
 
     raw_details = []
+    pass_screenshots = []
     for app in apps:
         if app["status"] == "DELETED":
             lines.append(f"| {code_cell(app['path'])} | DELETED | - | Not tested | - |")
@@ -569,12 +707,14 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None):
             if conclusion == "success" and artifact_url is not None:
                 summary = f"Passed ({dur})" if dur else "Passed"
                 lines.append(f"| {code_cell(app['path'])} | {status} | - | {cell(summary)} | {link_text} |")
+                if screenshots.get(app["key"]):
+                    pass_screenshots.append((app["path"], app["app"], screenshots[app["key"]]))
             else:
                 phase = ev.get("phase") or "-"
                 summary = summarize_failure(ev) if ev else (f"Job {conclusion}" if conclusion else "See job logs")
                 lines.append(f"| {code_cell(app['path'])} | {status} | {code_cell(phase, 80) if phase != '-' else '-'} | {code_cell(summary, 180)} | {link_text} |")
                 if conclusion in {"failure", "timed_out"} or (conclusion == "success" and artifact_url is None):
-                    raw_details.append(("lifecycle", app["path"], status, dur, job_url, artifact_url, ev))
+                    raw_details.append(("lifecycle", app["path"], app["app"], status, dur, job_url, artifact_url, screenshots.get(app["key"]), ev))
         elif len(matches) == 0 and (validate_failed or lifecycle_skipped):
             errs = validation.get(app["key"])
             links = ([f"[Validate Log]({val_job_url})"] if val_job_url else []) + ([f"[Validation]({val_artifact_url})"] if val_artifact_url else [])
@@ -616,8 +756,8 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None):
                 block_lines.append("</details>")
                 block = "\n".join(block_lines)
             else:
-                _, app_path, status, dur, job_url, art_url, ev = item
-                block = format_detail_block(app_path, status, dur, job_url, art_url, ev, is_open)
+                _, app_path, app_name, status, dur, job_url, art_url, shot_url, ev = item
+                block = format_detail_block(app_path, app_name, status, dur, job_url, art_url, shot_url, ev, is_open)
             projected = sum(len(line) + 1 for line in lines) + len(block) + sum(len(line) + 1 for line in footer) + 200
             if projected > MAX_COMMENT_CHARS:
                 omitted += 1
@@ -626,6 +766,18 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None):
         if omitted:
             lines.append(f"_{omitted} additional failure detail block(s) omitted due to GitHub comment size limit; see job summaries and artifacts._")
             lines.append("")
+
+    if pass_screenshots:
+        lines.extend(["", "### Screenshots", ""])
+        for app_path, app_name, shot_url in pass_screenshots:
+            alt = cell(f"{app_name} UI screenshot", 100).replace("[", "").replace("]", "")
+            block = f"<details>\n<summary>{code_cell(app_path)} — ✅ PASS (UI screenshot)</summary>\n\n![{alt}]({shot_url})\n</details>"
+            projected = sum(len(line) + 1 for line in lines) + len(block) + sum(len(line) + 1 for line in footer) + 200
+            if projected > MAX_COMMENT_CHARS:
+                lines.append("_Additional screenshots omitted due to GitHub comment size limit; download artifacts._")
+                lines.append("")
+                break
+            lines.extend([block, ""])
 
     lines.extend(footer)
     return "\n".join(lines)
@@ -682,21 +834,46 @@ def report():
         if len(val_artifacts) == 1:
             validation = validation_from_artifact(val_artifacts[0])
 
-    evidences = {}
-    fetched = 0
+    # Prioritize failed/timed-out apps so passing screenshots cannot starve failure diagnostics.
+    failed_candidates, passed_candidates = [], []
     for app in apps:
-        if app["status"] == "DELETED" or fetched >= MAX_EVIDENCE_FETCHES:
+        if app["status"] == "DELETED":
             continue
         matches = [j for j in jobs if f"({app['key']}) / " in j["name"] or f"E2E {app['key']} / " in j["name"]]
-        if len(matches) != 1 or matches[0].get("conclusion") not in {"failure", "timed_out"}:
+        if len(matches) != 1:
             continue
+        conclusion = matches[0].get("conclusion")
         evidence_name = f"app-e2e-evidence-{run['run_attempt']}-{app['key']}"
         found = [a for a in artifacts if a["name"] == evidence_name and not a["expired"]]
-        if len(found) == 1:
-            evidences[app["key"]] = evidence_from_artifact(found[0])
-            fetched += 1
+        if len(found) != 1:
+            continue
+        if conclusion in {"failure", "timed_out"}:
+            failed_candidates.append((app, found[0]))
+        elif conclusion == "success":
+            passed_candidates.append((app, found[0]))
 
-    body = render(apps, jobs, artifacts, run, validation=validation, evidences=evidences)
+    evidences = {}
+    pending_pngs = {}
+    fetched = 0
+    for app, artifact in failed_candidates:
+        if fetched >= MAX_EVIDENCE_FETCHES:
+            break
+        ev = evidence_from_artifact(artifact)
+        png = ev.pop("screenshot_png", None)
+        if png:
+            pending_pngs[app["key"]] = png
+        evidences[app["key"]] = ev
+        fetched += 1
+    for app, artifact in passed_candidates:
+        if fetched >= MAX_EVIDENCE_FETCHES or len(pending_pngs) >= MAX_SCREENSHOT_UPLOADS:
+            break
+        png = pass_screenshot_from_artifact(artifact)
+        if png:
+            pending_pngs[app["key"]] = png
+        fetched += 1
+
+    screenshots = publish_screenshots(number, run, pending_pngs)
+    body = render(apps, jobs, artifacts, run, validation=validation, evidences=evidences, screenshots=screenshots)
     write_summary(body)
     comments = pages(f"/repos/{REPO}/issues/{number}/comments")
     existing = [c for c in comments if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith(MARKER)]
