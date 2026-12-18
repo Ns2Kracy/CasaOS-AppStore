@@ -1,7 +1,7 @@
 name: nginxproxymanager
 services:
   nginxproxymanager:
-    image: jc21/nginx-proxy-manager:2.13.5
+    image: jc21/nginx-proxy-manager:2.17.1
     deploy:
       resources:
         reservations:
@@ -57,7 +57,6 @@ x-casaos:
   architectures:
     - amd64
     - arm64
-    - arm
   main: nginxproxymanager
   author: ZimaOS Team
   category: Networking
@@ -125,69 +124,69 @@ x-casaos:
     zh_CN: Nginx 代理管理器
   index: /
   port_map: "81"
-  version: "2.13.5"
-  update_at: "2025-11-18"
+  version: "2.17.1"
+  update_at: "2026-11-19"
   release_notes:
     en_US: |-
-      - v2.13.5 adds Vietnamese and Italian locales, with Dutch added and Polish, Russian, Slovak, and Chinese translations updated.
-      - Fixes include web crashes when viewing Custom Certificates and translation text spacing issues.
-      - Upgrade notifications, mobile UI/UX improvements, certbot-azure-dns updates, and refreshed OpenResty, Certbot, and s6-overlay components are included.
+      - v2.17.1 refreshes the OpenResty 1.31.9.1 base image with nginx2root backported fixes, fixes SSL toggles resetting to off when requesting a new certificate during host creation, and moves nginx variables into their own include file (re-adding the forward_host variable).
+      - Upgrading from 2.13.5 also brings the Debian Trixie base image with refreshed OpenResty, Certbot 5.10.0 and Python, a new Logs viewer in the UI, per-path access lists, certificate details in host tables, and reuseport performance improvements.
+      - Includes fixes for CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 and CVE-2025-55182 plus authentication hardening; because Certbot was updated, DNS plugins may need dependency tweaks and EdgeDNS, Beget and Infomaniak certificates may need to be recreated.
     en_GB: |-
-      - v2.13.5 adds Vietnamese and Italian locales, with Dutch added and Polish, Russian, Slovak, and Chinese translations updated.
-      - Fixes include web crashes when viewing Custom Certificates and translation text spacing issues.
-      - Upgrade notifications, mobile UI/UX improvements, certbot-azure-dns updates, and refreshed OpenResty, Certbot, and s6-overlay components are included.
+      - v2.17.1 refreshes the OpenResty 1.31.9.1 base image with nginx2root backported fixes, fixes SSL toggles resetting to off when requesting a new certificate during host creation, and moves nginx variables into their own include file (re-adding the forward_host variable).
+      - Upgrading from 2.13.5 also brings the Debian Trixie base image with refreshed OpenResty, Certbot 5.10.0 and Python, a new Logs viewer in the UI, per-path access lists, certificate details in host tables, and reuseport performance improvements.
+      - Includes fixes for CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 and CVE-2025-55182 plus authentication hardening; because Certbot was updated, DNS plugins may need dependency tweaks and EdgeDNS, Beget and Infomaniak certificates may need to be recreated.
     it_IT: |-
-      - v2.13.5 aggiunge le versioni locali vietnamita e italiana, con l'aggiunta dell'olandese e l'aggiornamento delle traduzioni polacca, russa, slovacca e cinese.
-      - Le correzioni includono arresti anomali del Web durante la visualizzazione di certificati personalizzati e problemi di spaziatura del testo di traduzione.
-      - Sono inclusi notifiche di aggiornamento, miglioramenti UI/UX mobili, aggiornamenti certbot-azure-dns e componenti OpenResty, Certbot e s6-overlay aggiornati.
+      - v2.17.1 aggiorna l'immagine base OpenResty 1.31.9.1 con le correzioni backportate di nginx2root, corregge gli interruttori SSL che si disattivavano quando si richiede un nuovo certificato durante la creazione dell'host e sposta le variabili nginx in un file include dedicato (reintroducendo la variabile forward_host).
+      - L'aggiornamento da 2.13.5 porta anche l'immagine base Debian Trixie con OpenResty, Certbot 5.10.0 e Python aggiornati, un nuovo visualizzatore di Log nella UI, elenchi di accesso per percorso, dettagli del certificato nelle tabelle degli host e miglioramenti di prestazioni con reuseport.
+      - Include correzioni per CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 e CVE-2025-55182 e rafforzamento dell'autenticazione; poiché Certbot è stato aggiornato, i plugin DNS potrebbero richiedere modifiche alle dipendenze e i certificati EdgeDNS, Beget e Infomaniak potrebbero dover essere ricreati.
     nb_NO: |-
-      - v2.13.5 legger til vietnamesiske og italienske lokaliteter, med nederlandsk lagt til og polske, russiske, slovakiske og kinesiske oversettelser oppdatert.
-      - Rettelser inkluderer nettkrasj ved visning av tilpassede sertifikater og problemer med oversettelse av tekstavstand.
-      - Oppgraderingsvarsler, mobile UI/UX forbedringer, certbot-azure-dns oppdateringer og oppdaterte OpenResty, Certbot og s6-overlay komponenter er inkludert.
+      - v2.17.1 oppdaterer OpenResty 1.31.9.1-basisbildet med tilbakeportede rettelser fra nginx2root, retter at SSL-brytere nullstilles når man ber om et nytt sertifikat ved oppretting av vert, og flytter nginx-variabler til en egen include-fil (forward_host-variabelen er lagt tilbake).
+      - Oppgraderingen fra 2.13.5 gir også Debian Trixie-basisbilde med oppdatert OpenResty, Certbot 5.10.0 og Python, ny Logg-visning i UI, tilgangslister per sti, sertifikatdetaljer i vertstabeller og reuseport-ytelsesforbedringer.
+      - Inkluderer rettelser for CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 og CVE-2025-55182 samt herding av autentisering; fordi Certbot er oppdatert, kan DNS-plugins trenge avhengighetsjusteringer, og EdgeDNS-, Beget- og Infomaniak-sertifikater kan måtte opprettes på nytt.
     zh_CN: |-
-      - v2.13.5 增加了 Vietnamese 和 Italian locales，同时新增 Dutch，并更新 Polish、Russian、Slovak 和 Chinese translations。
-      - 修复了查看 Custom Certificates 时 web crashes 和 translation text spacing issues。
-      - 包含 upgrade notifications、mobile UI/UX 改进、certbot-azure-dns 更新，以及刷新的 OpenResty、Certbot 和 s6-overlay 组件。
+      - v2.17.1 更新了 OpenResty 1.31.9.1 基础镜像（包含 nginx2root 回溯修复），修复创建主机时请求新证书导致 SSL 开关被重置为关闭的问题，并将 nginx 变量移至独立的 include 文件（重新加入 forward_host 变量）。
+      - 从 2.13.5 升级还带来了 Debian Trixie 基础镜像与更新的 OpenResty、Certbot 5.10.0 和 Python，全新的 UI 日志查看器、按路径的访问列表、主机表格中的证书详情以及 reuseport 性能改进。
+      - 包含 CVE-2026-42945、CVE-2026-8711、CVE-2026-9256 和 CVE-2025-55182 的修复及认证安全加固；由于 Certbot 已更新，DNS 插件可能需要调整依赖，EdgeDNS、Beget 和 Infomaniak 证书可能需要重新创建。
     ja_JP: |-
-      - v2.13.5 は Vietnamese と Italian locales を追加し、Dutch を追加、Polish、Russian、Slovak、Chinese translations を更新します。
-      - Custom Certificates 表示時の web crashes と translation text spacing issues が修正されました。
-      - upgrade notifications、mobile UI/UX 改善、certbot-azure-dns 更新、更新された OpenResty、Certbot、s6-overlay コンポーネントが含まれます。
+      - v2.17.1 は OpenResty 1.31.9.1 ベースイメージを更新し（nginx2root のバックポート修正を含む）、ホスト作成時に新しい証明書を要求すると SSL トグルがオフにリセットされる問題を修正し、nginx 変数を専用の include ファイルへ移動しました（forward_host 変数を再追加）。
+      - 2.13.5 からのアップグレードでは、Debian Trixie ベースイメージと更新された OpenResty、Certbot 5.10.0、Python、新しい UI ログビューア、パスごとのアクセスリスト、ホスト一覧の証明書詳細、reuseport によるパフォーマンス改善も含まれます。
+      - CVE-2026-42945、CVE-2026-8711、CVE-2026-9256、CVE-2025-55182 の修正と認証の強化が含まれます。Certbot が更新されたため DNS プラグインの依存関係調整が必要な場合があり、EdgeDNS、Beget、Infomaniak の証明書は再作成が必要になる場合があります。
     ko_KR: |-
-      - v2.13.5는 Vietnamese 및 Italian locales를 추가하고 Dutch를 추가하며 Polish, Russian, Slovak, Chinese translations를 업데이트합니다.
-      - Custom Certificates 보기 중 web crashes와 translation text spacing issues가 수정되었습니다.
-      - upgrade notifications, mobile UI/UX 개선, certbot-azure-dns 업데이트, 갱신된 OpenResty, Certbot, s6-overlay 구성 요소가 포함됩니다.
+      - v2.17.1은 nginx2root 백포트 수정이 포함된 OpenResty 1.31.9.1 기본 이미지를 적용하고, 호스트 생성 중 새 인증서를 요청하면 SSL 토글이 꺼지는 문제를 수정하며, nginx 변수를 별도 include 파일로 옮겼습니다(forward_host 변수 재추가).
+      - 2.13.5에서 업그레이드하면 Debian Trixie 기본 이미지와 갱신된 OpenResty, Certbot 5.10.0, Python, 새로운 UI 로그 뷰어, 경로별 액세스 목록, 호스트 표의 인증서 정보, reuseport 성능 개선도 포함됩니다.
+      - CVE-2026-42945, CVE-2026-8711, CVE-2026-9256, CVE-2025-55182 수정과 인증 강화가 포함됩니다. Certbot이 갱신되었으므로 DNS 플러그인의 의존성 조정이 필요할 수 있으며 EdgeDNS, Beget, Infomaniak 인증서는 다시 생성해야 할 수 있습니다.
     fr_FR: |-
-      - v2.13.5 ajoute Vietnamese et Italian locales, ajoute Dutch et met a jour Polish, Russian, Slovak et Chinese translations.
-      - Les web crashes lors de l'affichage de Custom Certificates et les translation text spacing issues ont ete corriges.
-      - Inclut upgrade notifications, des ameliorations mobile UI/UX, des mises a jour certbot-azure-dns et des composants OpenResty, Certbot et s6-overlay rafraichis.
+      - v2.17.1 met a jour l'image de base OpenResty 1.31.9.1 avec les correctifs retroportes de nginx2root, corrige la reinitialisation des interrupteurs SSL lors de la demande d'un nouveau certificat pendant la creation d'un hote, et deplace les variables nginx dans leur propre fichier include (la variable forward_host est reintegree).
+      - La mise a niveau depuis 2.13.5 apporte aussi l'image de base Debian Trixie avec OpenResty, Certbot 5.10.0 et Python actualises, une visionneuse de journaux dans l'interface, des listes d'acces par chemin, les details de certificat dans les tableaux d'hotes et des ameliorations de performances avec reuseport.
+      - Inclut les correctifs pour CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 et CVE-2025-55182 ainsi qu'un durcissement de l'authentification ; Certbot ayant ete mis a jour, les plugins DNS peuvent necessiter des ajustements de dependances et les certificats EdgeDNS, Beget et Infomaniak peuvent devoir etre recrees.
     de_DE: |-
-      - v2.13.5 fuegt Vietnamese und Italian locales hinzu, ergaenzt Dutch und aktualisiert Polish, Russian, Slovak und Chinese translations.
-      - Behoben wurden web crashes beim Anzeigen von Custom Certificates und translation text spacing issues.
-      - Enthalten sind upgrade notifications, mobile UI/UX-Verbesserungen, certbot-azure-dns-Updates sowie aktualisierte OpenResty-, Certbot- und s6-overlay-Komponenten.
+      - v2.17.1 aktualisiert das OpenResty-1.31.9.1-Basisimage mit zurückportierten nginx2root-Korrekturen, behebt, dass SSL-Schalter beim Anfordern eines neuen Zertifikats während der Host-Erstellung zurückgesetzt werden, und verschiebt nginx-Variablen in eine eigene Include-Datei (die Variable forward_host wurde wieder hinzugefügt).
+      - Das Upgrade von 2.13.5 bringt außerdem das Debian-Trixie-Basisimage mit aktualisiertem OpenResty, Certbot 5.10.0 und Python, einen neuen Protokoll-Viewer in der UI, Zugriffslisten pro Pfad, Zertifikatsdetails in Host-Tabellen und reuseport-Leistungsverbesserungen.
+      - Enthält Korrekturen für CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 und CVE-2025-55182 sowie Härtung der Authentifizierung; da Certbot aktualisiert wurde, können DNS-Plugins Anpassungen der Abhängigkeiten erfordern und EdgeDNS-, Beget- und Infomaniak-Zertifikate müssen eventuell neu erstellt werden.
     sv_SE: |-
-      - v2.13.5 lägger till vietnamesiska och italienska språk, med holländska tillagda och polska, ryska, slovakiska och kinesiska översättningar uppdaterade.
-      - Korrigeringar inkluderar webbkrascher vid visning av anpassade certifikat och problem med översättningstextavstånd.
-      - Uppgraderingsmeddelanden, mobila UI/UX förbättringar, certbot-azure-dns uppdateringar och uppdaterade OpenResty, Certbot och s6-overlay komponenter ingår.
+      - v2.17.1 uppdaterar OpenResty 1.31.9.1-basbilden med tillbakaportade nginx2root-korrigeringar, åtgärdar att SSL-reglage nollställs när ett nytt certifikat begärs vid skapande av värd, och flyttar nginx-variabler till en egen inkluderingsfil (forward_host-variabeln har lagts tillbaka).
+      - Uppgraderingen från 2.13.5 ger även Debian Trixie-basbild med uppdaterade OpenResty, Certbot 5.10.0 och Python, en ny loggvisare i UI, åtkomstlistor per sökväg, certifikatdetaljer i värdtabeller och reuseport-prestandaförbättringar.
+      - Innehåller korrigeringar för CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 och CVE-2025-55182 samt härdad autentisering; eftersom Certbot uppdaterats kan DNS-plugin-program kräva justeringar av beroenden och EdgeDNS-, Beget- och Infomaniak-certifikat kan behöva skapas på nytt.
     el_GR: |-
-      - Το v2.13.5 προσθέτει βιετναμέζικα και ιταλικά τοπικά, με προσθήκη Ολλανδικών και ενημερωμένες μεταφράσεις στα Πολωνικά, Ρωσικά, Σλοβακικά και Κινέζικα.
-      - Οι διορθώσεις περιλαμβάνουν σφάλματα ιστού κατά την προβολή προσαρμοσμένων πιστοποιητικών και ζητήματα απόστασης κειμένου μετάφρασης.
-      - Περιλαμβάνονται ειδοποιήσεις αναβάθμισης, βελτιώσεις UI/UX για κινητά, ενημερώσεις certbot-azure-dns και ανανεωμένα στοιχεία OpenResty, Certbot και s6-overlay.
+      - Το v2.17.1 ανανεώνει τη βασική εικόνα OpenResty 1.31.9.1 με τις διορθώσεις nginx2root, διορθώνει την επαναφορά των διακοπτών SSL όταν ζητείται νέο πιστοποιητικό κατά τη δημιουργία κεντρικού υπολογιστή και μεταφέρει τις μεταβλητές nginx σε δικό τους αρχείο include (η μεταβλητή forward_host προστέθηκε ξανά).
+      - Η αναβάθμιση από 2.13.5 φέρνει επίσης τη βασική εικόνα Debian Trixie με ανανεωμένα OpenResty, Certbot 5.10.0 και Python, νέο πρόγραμμα προβολής αρχείων καταγραφής στη διεπαφή, λίστες πρόσβασης ανά διαδρομή, λεπτομέρειες πιστοποιητικών στους πίνακες κεντρικών υπολογιστών και βελτιώσεις απόδοσης με reuseport.
+      - Περιλαμβάνει διορθώσεις για CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 και CVE-2025-55182 καθώς και ενίσχυση της αυθεντικοποίησης· επειδή το Certbot ενημερώθηκε, τα πρόσθετα DNS μπορεί να χρειάζονται προσαρμογές εξαρτήσεων και τα πιστοποιητικά EdgeDNS, Beget και Infomaniak ίσως χρειαστεί να δημιουργηθούν ξανά.
     hr_HR: |-
-      - v2.13.5 dodaje vijetnamske i talijanske lokalitete, s dodanim nizozemskim i ažuriranim prijevodima na poljski, ruski, slovački i kineski.
-      - Popravci uključuju rušenje weba prilikom pregledavanja prilagođenih certifikata i probleme s razmacima u tekstu prijevoda.
-      - Uključene su obavijesti o nadogradnji, mobilna UI/UX poboljšanja, certbot-azure-dns ažuriranja i osvježene OpenResty, Certbot i s6-overlay komponente.
+      - v2.17.1 osvježava osnovnu sliku OpenResty 1.31.9.1 s prenesenim ispravcima nginx2root, ispravlja resetiranje SSL prekidača pri traženju novog certifikata tijekom stvaranja hosta i premješta nginx varijable u zasebnu include datoteku (varijabla forward_host je vraćena).
+      - Nadogradnja s 2.13.5 donosi i osnovnu sliku Debian Trixie s osvježenim OpenResty, Certbot 5.10.0 i Python, novi preglednik dnevnika u sučelju, popise pristupa po putanji, detalje certifikata u tablicama hostova i reuseport poboljšanja performansi.
+      - Uključuje ispravke za CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 i CVE-2025-55182 te jačanje autentikacije; budući da je Certbot ažuriran, DNS dodaci mogu zahtijevati prilagodbu ovisnosti, a EdgeDNS, Beget i Infomaniak certifikati možda će se morati ponovno stvoriti.
     pt_PT: |-
-      - v2.13.5 acrescenta as localizações vietnamita e italiana, com o holandês adicionado e as traduções para polaco, russo, eslovaco e chinês atualizadas.
-      - As correções incluem falhas na web ao visualizar certificados personalizados e problemas de espaçamento de texto de tradução.
-      - Estão incluídas notificações de atualização, melhorias móveis UI/UX, atualizações certbot-azure-dns e componentes atualizados OpenResty, Certbot e s6-overlay.
+      - O v2.17.1 atualiza a imagem base OpenResty 1.31.9.1 com as correções nginx2root, corrige a reposição dos interruptores SSL ao pedir um novo certificado durante a criação de um host e move as variáveis nginx para um ficheiro include próprio (a variável forward_host foi adicionada novamente).
+      - A atualização de 2.13.5 traz também a imagem base Debian Trixie com OpenResty, Certbot 5.10.0 e Python atualizados, um novo visualizador de registos na interface, listas de acesso por caminho, detalhes dos certificados nas tabelas de hosts e melhorias de desempenho com reuseport.
+      - Inclui correções para CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 e CVE-2025-55182 e reforço da autenticação; como o Certbot foi atualizado, os plugins DNS podem exigir ajustes nas dependências e os certificados EdgeDNS, Beget e Infomaniak podem ter de ser recriados.
     ru_RU: |-
-      - v2.13.5 добавляет вьетнамский и итальянский языки, добавлен голландский и обновлены польский, русский, словацкий и китайский переводы.
-      - Исправления включают сбои в работе сети при просмотре пользовательских сертификатов и проблемы с расстоянием между текстами при переводе.
-      - Включены уведомления об обновлениях, улучшения мобильных UI/UX, обновления certbot-azure-dns и обновленные компоненты OpenResty, Certbot и s6-overlay.
+      - v2.17.1 обновляет базовый образ OpenResty 1.31.9.1 с перенесёнными исправлениями nginx2root, исправляет сброс переключателей SSL при запросе нового сертификата при создании хоста и переносит переменные nginx в отдельный include-файл (переменная forward_host возвращена).
+      - Обновление с 2.13.5 также приносит базовый образ Debian Trixie с обновлёнными OpenResty, Certbot 5.10.0 и Python, новый просмотрщик журналов в интерфейсе, списки доступа по путям, сведения о сертификатах в таблицах хостов и улучшения производительности reuseport.
+      - Включает исправления для CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 и CVE-2025-55182, а также усиление аутентификации; поскольку Certbot обновлён, DNS-плагинам может потребоваться корректировка зависимостей, а сертификаты EdgeDNS, Beget и Infomaniak, возможно, придётся создать заново.
     tr_TR: |-
-      - v2.13.5 Vietnamca ve İtalyanca yerel ayarları ekler; Felemenkçe eklenir ve Lehçe, Rusça, Slovakça ve Çince çeviriler güncellenir.
-      - Düzeltmeler, Özel Sertifikaları görüntülerken web çökmelerini ve çeviri metni aralığı sorunlarını içerir.
-      - Yükseltme bildirimleri, mobil UI/UX iyileştirmeleri, certbot-azure-dns güncellemeleri ve yenilenen OpenResty, Certbot ve s6-overlay bileşenleri dahildir.
+      - v2.17.1, nginx2root geri aktarılan düzeltmeleriyle OpenResty 1.31.9.1 temel imajını yeniler, ana makine oluştururken yeni sertifika istenince SSL anahtarlarının kapalıya sıfırlanmasını düzeltir ve nginx değişkenlerini ayrı bir include dosyasına taşır (forward_host değişkeni yeniden eklendi).
+      - 2.13.5 sürümünden yükseltme ayrıca Debian Trixie temel imajını, yenilenmiş OpenResty, Certbot 5.10.0 ve Python'u, arayüzde yeni Günlük görüntüleyiciyi, yol başına erişim listelerini, ana makine tablolarında sertifika ayrıntılarını ve reuseport performans iyileştirmelerini getirir.
+      - CVE-2026-42945, CVE-2026-8711, CVE-2026-9256 ve CVE-2025-55182 düzeltmelerini ve kimlik doğrulama sıkılaştırmasını içerir; Certbot güncellendiği için DNS eklentileri bağımlılık ayarlamaları gerektirebilir ve EdgeDNS, Beget ve Infomaniak sertifikalarının yeniden oluşturulması gerekebilir.
   website: "https://nginxproxymanager.com"
   repo: "https://github.com/NginxProxyManager/nginx-proxy-manager"
   support: "https://github.com/NginxProxyManager/nginx-proxy-manager/issues"
