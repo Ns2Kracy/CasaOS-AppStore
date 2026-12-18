@@ -285,22 +285,42 @@ def parse_container_state(raw_stdout):
     return ", ".join(parts) if parts else None
 
 
+def read_json_member(archive, name, max_bytes=64 * 1024):
+    raw = read_zip_member(archive, name, max_bytes=max_bytes)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_case_end(archive):
+    info = {}
+    events_raw = read_zip_member(archive, "events.jsonl")
+    if not events_raw:
+        return info
+    for line in events_raw.decode("utf-8", errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "case_end":
+            info["verdict"] = str(ev.get("verdict") or "")
+            info["reason"] = str(ev.get("reason") or "")
+            raw_dt = ev.get("dt")
+            if isinstance(raw_dt, int) and not isinstance(raw_dt, bool) and raw_dt >= 0:
+                info["duration_s"] = raw_dt
+            elif isinstance(raw_dt, str) and raw_dt.isdigit():
+                info["duration_s"] = int(raw_dt)
+    return info
+
+
 def parse_evidence_zip(data):
     info = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        events_raw = read_zip_member(archive, "events.jsonl")
-        if events_raw:
-            for line in events_raw.decode("utf-8", errors="replace").splitlines():
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(ev, dict) and ev.get("type") == "case_end":
-                    info["verdict"] = str(ev.get("verdict") or "")
-                    info["reason"] = str(ev.get("reason") or "")
-                    dt = str(ev.get("dt") or "")
-                    if dt.isdigit():
-                        info["duration_s"] = int(dt)
+        info.update(parse_case_end(archive))
         inv_raw = read_zip_member(archive, f"{CASE_ID}/investigation.jsonl")
         if inv_raw:
             for line in inv_raw.decode("utf-8", errors="replace").splitlines():
@@ -388,18 +408,81 @@ def evidence_from_artifact(artifact):
         return {}
 
 
-def pass_screenshot_from_artifact(artifact):
-    if artifact.get("size_in_bytes", 0) > MAX_ARTIFACT_BYTES:
-        return None
-    try:
-        with zipfile.ZipFile(io.BytesIO(download_artifact(artifact))) as archive:
+def parse_pass_evidence_zip(data):
+    info = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        case_end = parse_case_end(archive)
+        if "verdict" in case_end:
+            info["verdict"] = case_end["verdict"]
+        if "duration_s" in case_end:
+            info["duration_s"] = case_end["duration_s"]
+        readiness = read_json_member(archive, f"{CASE_ID}/readiness.json")
+        if readiness:
+            info["readiness"] = {
+                "app_id": readiness["app_id"] if isinstance(readiness.get("app_id"), str) else "",
+                "application_status": readiness["application_status"] if isinstance(readiness.get("application_status"), str) else "",
+                "installation_status": readiness["installation_status"] if isinstance(readiness.get("installation_status"), str) else "",
+                "readiness_mode": readiness["readiness_mode"] if isinstance(readiness.get("readiness_mode"), str) else "",
+            }
+        # Never extract origin/host fields from application-browser.json (they carry the guest LAN IP).
+        app_browser = read_json_member(archive, f"{CASE_ID}/application-browser.json")
+        if app_browser:
+            port = app_browser.get("entry_port")
+            entry_port = port if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 else None
+            visible = app_browser.get("expected_content_visible")
+            info["browser"] = {
+                "status": "verified",
+                "app_id": app_browser["app_id"] if isinstance(app_browser.get("app_id"), str) else "",
+                "service": app_browser["service"] if isinstance(app_browser.get("service"), str) else "",
+                "entry_port": entry_port,
+                "expected_content_visible": visible if isinstance(visible, bool) else None,
+            }
+        else:
+            browser = read_json_member(archive, f"{CASE_ID}/browser.json")
+            if browser and browser.get("status") == "skipped":
+                reason = browser.get("reason")
+                info["browser"] = {
+                    "status": "skipped",
+                    "reason": reason if isinstance(reason, str) else "",
+                }
+        lifecycle = read_json_member(archive, f"{CASE_ID}/lifecycle.json")
+        if lifecycle:
+            lc_keys = ("installed", "stopped", "started", "restarted", "uninstalled", "containers_removed")
+            parsed_lc = {k: lifecycle[k] for k in lc_keys if isinstance(lifecycle.get(k), bool)}
+            if parsed_lc:
+                info["lifecycle"] = parsed_lc
+        restart = read_json_member(archive, f"{CASE_ID}/restart-transition.json")
+        if restart:
+            containers = restart.get("containers")
+            advanced = restart.get("all_start_times_advanced")
+            parsed_restart = {
+                "containers": containers if isinstance(containers, int) and not isinstance(containers, bool) and containers >= 0 else None,
+                "all_start_times_advanced": advanced if isinstance(advanced, bool) else None,
+            }
+            if parsed_restart["containers"] is not None or parsed_restart["all_start_times_advanced"] is not None:
+                info["restart"] = parsed_restart
+        cleanup = read_json_member(archive, f"{CASE_ID}/cleanup.json")
+        if cleanup:
+            parsed_cleanup = {k: cleanup[k] for k in ("application_removed", "private_files_removed") if isinstance(cleanup.get(k), bool)}
+            if parsed_cleanup:
+                info["cleanup"] = parsed_cleanup
+        if info.get("browser", {}).get("status") != "skipped":
             png = read_zip_member(archive, f"{CASE_ID}/application-browser.png", max_bytes=MAX_SCREENSHOT_BYTES)
-            return png if png and png.startswith(PNG_MAGIC) else None
+            if png and png.startswith(PNG_MAGIC):
+                info["screenshot_png"] = png
+    return info
+
+
+def pass_evidence_from_artifact(artifact):
+    if (artifact.get("size_in_bytes") or 0) > MAX_ARTIFACT_BYTES:
+        return {}
+    try:
+        return parse_pass_evidence_zip(download_artifact(artifact))
     except (urllib.error.URLError, zipfile.BadZipFile, ValueError, KeyError, OSError):
-        return None
+        return {}
 
 
-def ensure_screenshot_release(default_branch):
+def ensure_screenshot_release(default_branch=None):
     try:
         return api(f"/repos/{REPO}/releases/tags/{urllib.parse.quote(SCREENSHOT_TAG, safe='')}")
     except urllib.error.HTTPError as exc:
@@ -407,13 +490,14 @@ def ensure_screenshot_release(default_branch):
             raise
     payload = {
         "tag_name": SCREENSHOT_TAG,
-        "target_commitish": default_branch,
         "name": "E2E Screenshots (auto-managed)",
         "body": "Auto-managed browser screenshots embedded in Application PR E2E comments. Old assets are pruned automatically.",
         "draft": False,
         "prerelease": True,
         "generate_release_notes": False,
     }
+    if default_branch:
+        payload["target_commitish"] = default_branch
     try:
         return api(f"/repos/{REPO}/releases", payload, method="POST")
     except urllib.error.HTTPError as exc:
@@ -437,12 +521,12 @@ def delete_release_asset(asset_id):
             raise
 
 
-def publish_screenshots(pr_number, run, pending_pngs):
+def publish_screenshots(pr_number, run, pending_pngs, default_branch=None):
     if not pending_pngs or run["repository"].get("private"):
         return {}
     urls = {}
     try:
-        release = ensure_screenshot_release(run["repository"]["default_branch"])
+        release = ensure_screenshot_release(default_branch)
         release_id = release["id"]
         upload_base = release["upload_url"].split("{", 1)[0]
         if urllib.parse.urlparse(upload_base).scheme != "https":
@@ -511,7 +595,7 @@ def validate():
     manifest = json.loads((root / "manifest.json").read_text())
     reports = Path("out/app-e2e-validation")
     reports.mkdir(parents=True, exist_ok=True)
-    failed = False
+    failed_count = 0
     summary_rows = []
     detail_blocks = []
     for app in manifest["apps"]:
@@ -569,15 +653,22 @@ def validate():
             print(f"::error {loc}::{esc_cmd_data(first)}")
             summary_rows.append(f"| {code_cell(app['path'])} | ❌ FAIL | {code_cell(first, 200)} |")
             detail_blocks.append(f"<details open>\n<summary>{code_cell(app['path'])}</summary>\n\n{fenced(chr(10).join(errors))}\n</details>")
-            failed = True
+            failed_count += 1
         else:
             print(f"PASS {app['path']}")
             summary_rows.append(f"| {code_cell(app['path'])} | ✅ PASS | - |")
-    summary = ["## Compose Validation", "", "| Application | Result | Error |", "| --- | --- | --- |", *summary_rows]
+    total_count = len(summary_rows)
+    if total_count == 0:
+        headline = "No Compose files selected for validation."
+    elif failed_count:
+        headline = f"{failed_count} of {total_count} Compose file(s) failed validation."
+    else:
+        headline = f"All {total_count} Compose file(s) passed validation."
+    summary = ["## Compose Validation", "", headline, "", "| Application | Result | Error |", "| --- | --- | --- |", *summary_rows]
     if detail_blocks:
         summary.extend(["", "### Details", "", *detail_blocks])
     write_summary("\n".join(summary))
-    if failed:
+    if failed_count:
         raise SystemExit("Selected Compose validation failed; no VM tests were started")
 
 
@@ -660,6 +751,131 @@ def format_detail_block(app_path, app_name, status_label, duration, job_url, art
     return "\n".join(lines)
 
 
+def summarize_pass(ev, dur):
+    lc = ev.get("lifecycle") or {}
+    readiness = ev.get("readiness") or {}
+    browser = ev.get("browser") or {}
+    cleanup = ev.get("cleanup") or {}
+    stages = []
+    if lc.get("installed") is True or readiness.get("installation_status") == "completed":
+        stages.append("install")
+    if readiness.get("application_status") == "running":
+        stages.append("ready")
+    if browser.get("status") == "verified":
+        port = browser.get("entry_port")
+        if browser.get("expected_content_visible") is False:
+            stages.append(f"UI (port {port}, unconfirmed)" if port is not None else "UI (unconfirmed)")
+        else:
+            stages.append(f"UI (port {port})" if port is not None else "UI")
+    elif browser.get("status") == "skipped":
+        reason = browser.get("reason") or ""
+        if reason == "x_casaos_ui_entry_not_declared":
+            stages.append("UI skipped (no entry)")
+        elif reason:
+            stages.append(f"UI skipped ({code_cell(reason, 40)})")
+        else:
+            stages.append("UI skipped")
+    if all(lc.get(k) is True for k in ("stopped", "started", "restarted", "uninstalled")):
+        stages.append("lifecycle")
+    else:
+        done = [name for name, key in (("stop", "stopped"), ("start", "started"), ("restart", "restarted"), ("uninstall", "uninstalled")) if lc.get(key) is True]
+        if done:
+            stages.append("/".join(done))
+    if isinstance(cleanup, dict) and cleanup.get("application_removed") is True and cleanup.get("private_files_removed") is True:
+        stages.append("cleanup")
+    base = " · ".join(stages) if stages else "Passed"
+    return f"{base} ({dur})" if dur else base
+
+
+def format_pass_block(app_path, app_name, dur, shot_url, ev, collapsed):
+    lc = ev.get("lifecycle") or {}
+    readiness = ev.get("readiness") or {}
+    browser = ev.get("browser") or {}
+    restart = ev.get("restart") or {}
+    cleanup = ev.get("cleanup")
+    checks = []
+    app_id = readiness.get("app_id") or browser.get("app_id") or ""
+    if lc.get("installed") is True or readiness.get("installation_status") == "completed":
+        checks.append("- ✅ **Install:** completed" + (f" ({code_cell(app_id, 80)})" if app_id else ""))
+    elif lc.get("installed") is False:
+        checks.append("- ⚠️ **Install:** not reported as completed")
+    if readiness.get("application_status"):
+        icon = "✅" if readiness["application_status"] == "running" else "ℹ️"
+        checks.append(f"- {icon} **Ready:** status {code_cell(readiness['application_status'], 40)}")
+    if browser.get("status") == "verified":
+        visible = browser.get("expected_content_visible")
+        parts = []
+        if visible is True:
+            parts.append("content visible")
+        elif visible is False:
+            parts.append("content not confirmed")
+        if browser.get("entry_port") is not None:
+            parts.append(f"port {code_cell(browser['entry_port'], 16)}")
+        if browser.get("service"):
+            parts.append(f"service {code_cell(browser['service'], 80)}")
+        icon = "⚠️" if visible is False else "✅"
+        checks.append(f"- {icon} **Web UI:** {', '.join(parts) if parts else 'verified'}")
+    elif browser.get("status") == "skipped":
+        reason = browser.get("reason") or ""
+        if reason == "x_casaos_ui_entry_not_declared":
+            checks.append("- ⏭️ **Web UI:** skipped (no UI entry declared in Compose)")
+        elif reason:
+            checks.append(f"- ⏭️ **Web UI:** skipped ({code_cell(reason, 80)})")
+        else:
+            checks.append("- ⏭️ **Web UI:** skipped")
+    transitions = [name for name, key in (("stop", "stopped"), ("start", "started"), ("restart", "restarted")) if lc.get(key) is True]
+    if transitions or restart:
+        meta = []
+        containers = restart.get("containers")
+        if containers is not None:
+            meta.append(f"{containers} container" if containers == 1 else f"{containers} containers")
+        advanced = restart.get("all_start_times_advanced")
+        if advanced is True:
+            meta.append("all start times advanced")
+        elif advanced is False:
+            meta.append("start times not all advanced")
+        icon = "⚠️" if advanced is False else "✅"
+        label = " → ".join(transitions) if transitions else "restart"
+        checks.append(f"- {icon} **Stop/Start/Restart:** {label}" + (f" ({', '.join(meta)})" if meta else ""))
+    uninstalled, removed = lc.get("uninstalled"), lc.get("containers_removed")
+    if uninstalled is True and removed is True:
+        checks.append("- ✅ **Uninstall:** application and containers removed")
+    elif uninstalled is True:
+        icon = "⚠️" if removed is False else "✅"
+        detail = "application removed, containers still present" if removed is False else "application removed"
+        checks.append(f"- {icon} **Uninstall:** {detail}")
+    elif uninstalled is False:
+        checks.append("- ⚠️ **Uninstall:** not reported as removed")
+    if isinstance(cleanup, dict) and cleanup:
+        app_rm, files_rm = cleanup.get("application_removed"), cleanup.get("private_files_removed")
+        if app_rm is True and files_rm is True:
+            checks.append("- ✅ **Guest cleanup:** application and private files removed")
+        else:
+            parts = [f"{k}={v}" for k, v in (("application_removed", app_rm), ("private_files_removed", files_rm)) if isinstance(v, bool)]
+            if parts:
+                checks.append(f"- ⚠️ **Guest cleanup:** {code_cell(', '.join(parts), 120)}")
+    if not checks and not shot_url:
+        return None
+    alt = cell(f"{app_name} UI screenshot", 100).replace("[", "").replace("]", "") if shot_url else ""
+    if collapsed:
+        tags = ([dur] if dur else []) + (["UI screenshot"] if shot_url else [])
+        suffix = f" ({', '.join(tags)})" if tags else ""
+        block = ["<details>", f"<summary>{code_cell(app_path)} — ✅ PASS{suffix}</summary>"]
+        if checks:
+            block.extend(["", *checks])
+        if shot_url:
+            block.extend(["", f"![{alt}]({shot_url})"])
+        block.append("</details>")
+        return "\n".join(block)
+    if not checks:
+        return f"<details>\n<summary>{code_cell(app_path)} — ✅ PASS (UI screenshot)</summary>\n\n![{alt}]({shot_url})\n</details>"
+    suffix = f" ({dur})" if dur else ""
+    block = [f"#### {code_cell(app_path)} — ✅ PASS{suffix}", "", *checks]
+    if shot_url:
+        block.extend(["", "<details>", f"<summary>{code_cell(app_path)} — UI screenshot</summary>", "", f"![{alt}]({shot_url})", "</details>"])
+    return "\n".join(block)
+
+
 def render(apps, jobs, artifacts, run, validation=None, evidences=None, screenshots=None):
     validation = validation or {}
     evidences = evidences or {}
@@ -672,20 +888,14 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None, screensh
     val_artifact_url = f"{run['html_url']}/artifacts/{val_artifacts[0]['id']}" if len(val_artifacts) == 1 else None
     val_job_url = validate_job.get("html_url") if validate_job else None
 
-    conclusion_badge = {"success": "✅ success", "failure": "❌ failure",
-                        "cancelled": "⏹️ cancelled", "timed_out": "⏱️ timed_out"}.get(run["conclusion"], cell(run["conclusion"]))
-    lines = [MARKER, "## Application Lifecycle E2E", "",
-             f"Commit: `{run['tested_sha']}` · Run: [#{run['run_number']}]({run['html_url']})",
-             f"Conclusion: **{conclusion_badge}**", "",
-             f"Suite: `bbot-cli-install@2.2.3` / `{CASE_ID}` · ZimaOS `1.8.1`", "",
-             "| Application | Result | Phase | Summary | Links |",
-             "| --- | --- | --- | --- | --- |"]
-
+    table_rows = []
     raw_details = []
-    pass_screenshots = []
+    pass_items = []
+    counts = {"passed": 0, "failed": 0, "timed_out": 0, "cancelled": 0, "errored": 0, "skipped": 0, "deleted": 0}
     for app in apps:
         if app["status"] == "DELETED":
-            lines.append(f"| {code_cell(app['path'])} | DELETED | - | Not tested | - |")
+            counts["deleted"] += 1
+            table_rows.append(f"| {code_cell(app['path'])} | DELETED | - | Not tested | - |")
             continue
         matches = [j for j in jobs if f"({app['key']}) / " in j["name"] or f"E2E {app['key']} / " in j["name"]]
         evidence_name = f"app-e2e-evidence-{run['run_attempt']}-{app['key']}"
@@ -705,14 +915,30 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None, screensh
             links = ([f"[Log]({job_url})"] if job_url else []) + ([f"[Artifact]({artifact_url})"] if artifact_url else [])
             link_text = " · ".join(links) if links else "Unavailable"
             if conclusion == "success" and artifact_url is not None:
-                summary = f"Passed ({dur})" if dur else "Passed"
-                lines.append(f"| {code_cell(app['path'])} | {status} | - | {cell(summary)} | {link_text} |")
-                if screenshots.get(app["key"]):
-                    pass_screenshots.append((app["path"], app["app"], screenshots[app["key"]]))
+                counts["passed"] += 1
+                pass_items.append({
+                    "row_idx": len(table_rows),
+                    "path": app["path"],
+                    "app": app["app"],
+                    "dur": dur,
+                    "shot_url": screenshots.get(app["key"]),
+                    "ev": ev,
+                })
+                table_rows.append(f"| {code_cell(app['path'])} | {status} | - | {summarize_pass(ev, dur)} | {link_text} |")
             else:
+                if conclusion == "failure":
+                    counts["failed"] += 1
+                elif conclusion == "timed_out":
+                    counts["timed_out"] += 1
+                elif conclusion == "cancelled":
+                    counts["cancelled"] += 1
+                elif conclusion == "skipped":
+                    counts["skipped"] += 1
+                else:
+                    counts["errored"] += 1
                 phase = ev.get("phase") or "-"
                 summary = summarize_failure(ev) if ev else (f"Job {conclusion}" if conclusion else "See job logs")
-                lines.append(f"| {code_cell(app['path'])} | {status} | {code_cell(phase, 80) if phase != '-' else '-'} | {code_cell(summary, 180)} | {link_text} |")
+                table_rows.append(f"| {code_cell(app['path'])} | {status} | {code_cell(phase, 80) if phase != '-' else '-'} | {code_cell(summary, 180)} | {link_text} |")
                 if conclusion in {"failure", "timed_out"} or (conclusion == "success" and artifact_url is None):
                     raw_details.append(("lifecycle", app["path"], app["app"], status, dur, job_url, artifact_url, screenshots.get(app["key"]), ev))
         elif len(matches) == 0 and (validate_failed or lifecycle_skipped):
@@ -720,23 +946,72 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None, screensh
             links = ([f"[Validate Log]({val_job_url})"] if val_job_url else []) + ([f"[Validation]({val_artifact_url})"] if val_artifact_url else [])
             link_text = " · ".join(links) if links else "-"
             if errs:
+                counts["failed"] += 1
                 first = one_line(errs[0], 160)
                 if len(errs) > 1:
                     first += f" (+{len(errs) - 1} more)"
-                lines.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | {code_cell(first, 180)} | {link_text} |")
+                table_rows.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | {code_cell(first, 180)} | {link_text} |")
                 raw_details.append(("validate", app["path"], errs, val_job_url, val_artifact_url))
             elif errs == []:
-                lines.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | `validate` | Skipped: another app failed validation | {link_text} |")
+                counts["skipped"] += 1
+                table_rows.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | `validate` | Skipped: another app failed validation | {link_text} |")
             elif validate_failed:
-                lines.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | Validation failed without per-app report | {link_text} |")
+                counts["failed"] += 1
+                table_rows.append(f"| {code_cell(app['path'])} | ❌ VALIDATE FAILED | `validate` | Validation failed without per-app report | {link_text} |")
             else:
+                counts["skipped"] += 1
                 prep_link = f"[Prepare Log]({prepare_job['html_url']})" if prepare_job and prepare_job.get("html_url") else link_text
-                lines.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | - | Skipped before E2E | {prep_link} |")
+                table_rows.append(f"| {code_cell(app['path'])} | ⏭️ BLOCKED / SKIPPED | - | Skipped before E2E | {prep_link} |")
         else:
-            lines.append(f"| {code_cell(app['path'])} | ⚠️ ERROR (missing/ambiguous job) | - | Inspect workflow run | Unavailable |")
+            counts["errored"] += 1
+            table_rows.append(f"| {code_cell(app['path'])} | ⚠️ ERROR (missing/ambiguous job) | - | Inspect workflow run | Unavailable |")
 
     if not apps:
-        lines.append("| No changed application Compose | NOT REQUIRED | - | - | - |")
+        table_rows.append("| No changed application Compose | NOT REQUIRED | - | - | - |")
+
+    tested_total = sum(counts[k] for k in ("passed", "failed", "timed_out", "cancelled", "errored", "skipped"))
+    count_parts = []
+    if tested_total and counts["passed"] == tested_total:
+        count_parts.append(f"{counts['passed']}/{tested_total} passed")
+    elif tested_total:
+        for key, label in (("passed", "passed"), ("failed", "failed"), ("timed_out", "timed out"), ("cancelled", "cancelled")):
+            if counts[key]:
+                count_parts.append(f"{counts[key]} {label}")
+        if counts["errored"]:
+            count_parts.append(f"{counts['errored']} error" if counts["errored"] == 1 else f"{counts['errored']} errors")
+        if counts["skipped"]:
+            count_parts.append(f"{counts['skipped']} skipped")
+    if counts["deleted"]:
+        count_parts.append(f"{counts['deleted']} deleted")
+
+    conclusion_badge = {"success": "✅ success", "failure": "❌ failure",
+                        "cancelled": "⏹️ cancelled", "timed_out": "⏱️ timed_out"}.get(run["conclusion"], cell(run["conclusion"]))
+    count_suffix = f" ({', '.join(count_parts)})" if count_parts else ""
+    lines = [MARKER, "## Application Lifecycle E2E", "",
+             f"Commit: `{run['tested_sha']}` · Run: [#{run['run_number']}]({run['html_url']})",
+             f"Conclusion: **{conclusion_badge}{count_suffix}**"]
+    if run["conclusion"] == "success" and tested_total and counts["passed"] == tested_total:
+        ui_verified = sum(
+            1 for item in pass_items
+            if item["ev"].get("browser", {}).get("status") == "verified"
+            and item["ev"].get("browser", {}).get("expected_content_visible") is not False
+        )
+        ui_skipped = sum(1 for item in pass_items if item["ev"].get("browser", {}).get("status") == "skipped")
+        subject = "All lifecycle checks passed:" if tested_total == 1 else f"All {tested_total} apps passed"
+        if ui_verified == tested_total:
+            lines.append(f"{subject} Compose validation, install, readiness, web UI rendering, stop/start/restart, uninstall, and cleanup.")
+        elif ui_skipped == tested_total:
+            lines.append(f"{subject} Compose validation, install, readiness, stop/start/restart, uninstall, and cleanup (no web UI entry declared).")
+        elif ui_verified and ui_skipped:
+            lines.append(f"{subject} Compose validation, install, readiness, stop/start/restart, uninstall, and cleanup ({ui_verified} with web UI verified, {ui_skipped} headless).")
+        else:
+            lines.append(f"{subject} Compose validation, install, readiness, stop/start/restart, uninstall, and cleanup.")
+    lines.extend(["",
+                  f"Suite: `bbot-cli-install@2.2.3` / `{CASE_ID}` · ZimaOS `1.8.1`", "",
+                  "| Application | Result | Phase | Summary | Links |",
+                  "| --- | --- | --- | --- | --- |"])
+    table_offset = len(lines)
+    lines.extend(table_rows)
 
     footer = [f"<!-- source-run:{run['id']} attempt:{run['run_attempt']} -->"]
     if raw_details:
@@ -767,17 +1042,39 @@ def render(apps, jobs, artifacts, run, validation=None, evidences=None, screensh
             lines.append(f"_{omitted} additional failure detail block(s) omitted due to GitHub comment size limit; see job summaries and artifacts._")
             lines.append("")
 
-    if pass_screenshots:
-        lines.extend(["", "### Screenshots", ""])
-        for app_path, app_name, shot_url in pass_screenshots:
-            alt = cell(f"{app_name} UI screenshot", 100).replace("[", "").replace("]", "")
-            block = f"<details>\n<summary>{code_cell(app_path)} — ✅ PASS (UI screenshot)</summary>\n\n![{alt}]({shot_url})\n</details>"
-            projected = sum(len(line) + 1 for line in lines) + len(block) + sum(len(line) + 1 for line in footer) + 200
+    pass_blocks = []
+    collapsed_pass = bool(raw_details)
+    for item in pass_items:
+        block = format_pass_block(item["path"], item["app"], item["dur"], item["shot_url"], item["ev"], collapsed_pass)
+        if block:
+            pass_blocks.append((table_offset + item["row_idx"], item["shot_url"], block))
+    if pass_blocks:
+        pass_header_added = False
+        omitted_pass = 0
+        for row_idx, shot_url, block in pass_blocks:
+            header_lines = ["", "### Passed Verification", ""] if not pass_header_added else []
+            shot_link = " · [Screenshot](#passed-verification)" if shot_url else ""
+            projected = (
+                sum(len(line) + 1 for line in lines)
+                + sum(len(line) + 1 for line in header_lines)
+                + len(block) + 2 + len(shot_link)
+                + sum(len(line) + 1 for line in footer) + 200
+            )
             if projected > MAX_COMMENT_CHARS:
-                lines.append("_Additional screenshots omitted due to GitHub comment size limit; download artifacts._")
-                lines.append("")
-                break
+                omitted_pass += 1
+                continue
+            lines.extend(header_lines)
+            pass_header_added = True
             lines.extend([block, ""])
+            if shot_link:
+                lines[row_idx] = lines[row_idx][:-2] + shot_link + " |"
+        if omitted_pass:
+            notice = f"_{omitted_pass} additional passed verification block(s) omitted due to GitHub comment size limit; see job summaries and artifacts._"
+            pad = 0 if pass_header_added else 1
+            if sum(len(line) + 1 for line in lines) + pad + len(notice) + 2 + sum(len(line) + 1 for line in footer) <= MAX_COMMENT_CHARS:
+                if not pass_header_added:
+                    lines.append("")
+                lines.extend([notice, ""])
 
     lines.extend(footer)
     return "\n".join(lines)
@@ -834,7 +1131,7 @@ def report():
         if len(val_artifacts) == 1:
             validation = validation_from_artifact(val_artifacts[0])
 
-    # Prioritize failed/timed-out apps so passing screenshots cannot starve failure diagnostics.
+    # Prioritize failed/timed-out apps so passing evidence cannot starve failure diagnostics.
     failed_candidates, passed_candidates = [], []
     for app in apps:
         if app["status"] == "DELETED":
@@ -865,14 +1162,18 @@ def report():
         evidences[app["key"]] = ev
         fetched += 1
     for app, artifact in passed_candidates:
-        if fetched >= MAX_EVIDENCE_FETCHES or len(pending_pngs) >= MAX_SCREENSHOT_UPLOADS:
+        if fetched >= MAX_EVIDENCE_FETCHES:
             break
-        png = pass_screenshot_from_artifact(artifact)
-        if png:
+        ev = pass_evidence_from_artifact(artifact)
+        png = ev.pop("screenshot_png", None)
+        if png and len(pending_pngs) < MAX_SCREENSHOT_UPLOADS:
             pending_pngs[app["key"]] = png
+        if ev:
+            evidences[app["key"]] = ev
         fetched += 1
 
-    screenshots = publish_screenshots(number, run, pending_pngs)
+    default_branch = (event.get("repository") or {}).get("default_branch") or ((pr.get("base") or {}).get("repo") or {}).get("default_branch")
+    screenshots = publish_screenshots(number, run, pending_pngs, default_branch=default_branch)
     body = render(apps, jobs, artifacts, run, validation=validation, evidences=evidences, screenshots=screenshots)
     write_summary(body)
     comments = pages(f"/repos/{REPO}/issues/{number}/comments")

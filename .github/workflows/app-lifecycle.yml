@@ -136,6 +136,15 @@ jobs:
           def esc_prop(v):
               return esc_data(v).replace(":", "%3A").replace(",", "%2C")
 
+          def read_json(path):
+              if not path.is_file():
+                  return None
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+              except (ValueError, OSError):
+                  return None
+              return data if isinstance(data, dict) else None
+
           run_dir = Path(os.environ["E2E_ARTIFACTS"]) / os.environ["E2E_RUN_ID"]
           case_id = os.environ["CASE_ID"]
           case_dir = run_dir / case_id
@@ -160,7 +169,18 @@ jobs:
                   if isinstance(ev, dict) and ev.get("type") == "case_end":
                       verdict = str(ev.get("verdict") or "UNKNOWN")
                       reason = str(ev.get("reason") or "")
-                      dt = str(ev.get("dt") or "")
+                      raw_dt = ev.get("dt")
+                      if isinstance(raw_dt, int) and not isinstance(raw_dt, bool) and raw_dt >= 0:
+                          dt = str(raw_dt)
+                      elif isinstance(raw_dt, str) and raw_dt.isdigit():
+                          dt = raw_dt
+                      else:
+                          dt = ""
+
+          dur = ""
+          if dt:
+              secs = int(dt)
+              dur = f"{secs}s" if secs < 60 else (f"{secs // 60}m {secs % 60}s" if secs % 60 else f"{secs // 60}m")
 
           inv_file = case_dir / "investigation.jsonl"
           if inv_file.is_file():
@@ -174,10 +194,9 @@ jobs:
                       phase = str(pf.get("phase") or ev.get("phase") or "")
                       category = str(ev.get("error_category") or pf.get("reason") or "")
 
-          cleanup_file = case_dir / "cleanup.json"
-          if cleanup_file.is_file():
-              c = json.loads(cleanup_file.read_text(encoding="utf-8", errors="replace"))
-              cleanup = f"app_removed={bool(c.get('application_removed'))}, files_removed={bool(c.get('private_files_removed'))}"
+          cleanup_data = read_json(case_dir / "cleanup.json")
+          if cleanup_data is not None:
+              cleanup = f"app_removed={bool(cleanup_data.get('application_removed'))}, files_removed={bool(cleanup_data.get('private_files_removed'))}"
 
           task_error, cmd_stderr, states, logs = "", "", [], []
           diag_file = case_dir / "failure-diagnostics.json"
@@ -214,11 +233,105 @@ jobs:
                       logs.append(tail(out, 40, 4000))
 
           def code(v, limit=240):
-              return f"<code>{html.escape(one_line(v, limit), quote=False)}</code>"
+              return f"<code>{html.escape(one_line(v, limit), quote=False).replace('|', '&#124;').replace('`', '&#96;')}</code>"
+
+          pass_checks, notice_parts = [], []
+          if verdict == "PASS":
+              readiness = read_json(case_dir / "readiness.json") or {}
+              # Never read origin/host from application-browser.json (it contains the guest LAN IP).
+              app_browser = read_json(case_dir / "application-browser.json") or {}
+              browser = {} if app_browser else (read_json(case_dir / "browser.json") or {})
+              lifecycle = read_json(case_dir / "lifecycle.json") or {}
+              restart = read_json(case_dir / "restart-transition.json") or {}
+
+              if lifecycle.get("installed") is True or readiness.get("installation_status") == "completed":
+                  app_id = readiness.get("app_id") if isinstance(readiness.get("app_id"), str) else ""
+                  if not app_id and isinstance(app_browser.get("app_id"), str):
+                      app_id = app_browser["app_id"]
+                  pass_checks.append(("Install", "✅ Passed", f"app {code(app_id, 80)}" if app_id else "completed"))
+                  notice_parts.append("install")
+              elif lifecycle.get("installed") is False:
+                  pass_checks.append(("Install", "⚠️ Incomplete", "not reported as completed"))
+
+              app_status = readiness.get("application_status") if isinstance(readiness.get("application_status"), str) else ""
+              if app_status == "running":
+                  pass_checks.append(("Ready", "✅ Passed", f"status {code(app_status, 40)}"))
+                  notice_parts.append("ready")
+              elif app_status:
+                  pass_checks.append(("Ready", "ℹ️ Observed", f"status {code(app_status, 40)}"))
+
+              if app_browser:
+                  port = app_browser.get("entry_port")
+                  entry_port = port if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 else None
+                  service = app_browser.get("service") if isinstance(app_browser.get("service"), str) else ""
+                  visible = app_browser.get("expected_content_visible")
+                  parts = []
+                  if visible is True:
+                      parts.append("content visible")
+                  elif visible is False:
+                      parts.append("content not confirmed")
+                  if entry_port is not None:
+                      parts.append(f"port {code(entry_port, 16)}")
+                  if service:
+                      parts.append(f"service {code(service, 80)}")
+                  pass_checks.append(("Web UI", "⚠️ Unconfirmed" if visible is False else "✅ Passed", ", ".join(parts) if parts else "verified"))
+                  if visible is False:
+                      notice_parts.append(f"UI (port {entry_port}, unconfirmed)" if entry_port is not None else "UI (unconfirmed)")
+                  else:
+                      notice_parts.append(f"UI (port {entry_port})" if entry_port is not None else "UI")
+              elif browser.get("status") == "skipped":
+                  b_reason = browser.get("reason") if isinstance(browser.get("reason"), str) else ""
+                  if b_reason == "x_casaos_ui_entry_not_declared":
+                      pass_checks.append(("Web UI", "⏭️ Skipped", "no UI entry declared in Compose"))
+                      notice_parts.append("UI skipped (no entry)")
+                  elif b_reason:
+                      pass_checks.append(("Web UI", "⏭️ Skipped", code(b_reason, 80)))
+                      notice_parts.append(f"UI skipped ({one_line(b_reason, 40)})")
+                  else:
+                      pass_checks.append(("Web UI", "⏭️ Skipped", "-"))
+                      notice_parts.append("UI skipped")
+
+              transitions = [name for name, key in (("stop", "stopped"), ("start", "started"), ("restart", "restarted")) if lifecycle.get(key) is True]
+              containers = restart.get("containers")
+              count = containers if isinstance(containers, int) and not isinstance(containers, bool) and containers >= 0 else None
+              advanced = restart.get("all_start_times_advanced")
+              if transitions or count is not None or isinstance(advanced, bool):
+                  meta = []
+                  if transitions and len(transitions) < 3:
+                      meta.append("/".join(transitions))
+                  if count is not None:
+                      meta.append(f"{count} container" if count == 1 else f"{count} containers")
+                  if advanced is True:
+                      meta.append("all start times advanced")
+                  elif advanced is False:
+                      meta.append("start times not all advanced")
+                  pass_checks.append(("Stop / Start / Restart", "⚠️ Incomplete" if advanced is False else "✅ Passed", ", ".join(meta) if meta else "verified"))
+                  if transitions:
+                      notice_parts.append("/".join(transitions))
+
+              uninstalled, removed = lifecycle.get("uninstalled"), lifecycle.get("containers_removed")
+              if uninstalled is True and removed is True:
+                  pass_checks.append(("Uninstall", "✅ Passed", "application and containers removed"))
+                  notice_parts.append("uninstall")
+              elif uninstalled is True:
+                  pass_checks.append(("Uninstall", "⚠️ Incomplete" if removed is False else "✅ Passed", "application removed, containers still present" if removed is False else "application removed"))
+                  notice_parts.append("uninstall")
+              elif uninstalled is False:
+                  pass_checks.append(("Uninstall", "⚠️ Incomplete", "not reported as removed"))
+
+              if cleanup_data:
+                  app_rm, files_rm = cleanup_data.get("application_removed"), cleanup_data.get("private_files_removed")
+                  if app_rm is True and files_rm is True:
+                      pass_checks.append(("Guest cleanup", "✅ Passed", "application and private files removed"))
+                      notice_parts.append("cleanup")
+                  else:
+                      c_parts = [f"{k}={v}" for k, v in (("application_removed", app_rm), ("private_files_removed", files_rm)) if isinstance(v, bool)]
+                      if c_parts:
+                          pass_checks.append(("Guest cleanup", "⚠️ Incomplete", code(", ".join(c_parts), 120)))
 
           badge = "✅ PASS" if verdict == "PASS" else f"❌ {verdict}"
           md = [f"### {badge} — {code(app_path, 160)}", ""]
-          md.append(f"- **Run ID:** {code(os.environ['E2E_RUN_ID'], 120)}" + (f" · **Duration:** {code(dt + 's', 32)}" if dt else ""))
+          md.append(f"- **Run ID:** {code(os.environ['E2E_RUN_ID'], 120)}" + (f" · **Duration:** {code(dur, 32)}" if dur else ""))
           if phase:
               md.append(f"- **Phase:** {code(phase, 200)}")
           if reason:
@@ -227,8 +340,12 @@ jobs:
               md.append(f"- **Category:** {code(category, 120)}")
           if states:
               md.append(f"- **Container:** {code(' | '.join(states), 300)}")
-          if cleanup:
+          if cleanup and not any(name == "Guest cleanup" for name, _, _ in pass_checks):
               md.append(f"- **Cleanup:** {code(cleanup, 120)}")
+          if pass_checks:
+              md.extend(["", "#### Verification", "", "| Check | Status | Details |", "| --- | --- | --- |"])
+              for name, status_txt, detail in pass_checks:
+                  md.append(f"| {name} | {status_txt} | {detail} |")
           if task_error:
               md.extend(["", "#### Task error", fenced(tail(task_error, 20, 2500))])
           elif cmd_stderr:
@@ -246,12 +363,13 @@ jobs:
               with open(summary_path, "a", encoding="utf-8") as handle:
                   handle.write("\n".join(md) + "\n")
 
+          loc = f"file={esc_prop(app_path)}" if app_path.startswith("Apps/") else ""
           if verdict != "PASS":
               token = secrets.token_hex(16)
               print(f"::group::Failure diagnostics ({esc_data(one_line(app_path, 120))})")
               print(f"::stop-commands::{token}")
               print(f"app: {one_line(app_path, 200)}")
-              print(f"verdict: {verdict}" + (f" ({dt}s)" if dt else ""))
+              print(f"verdict: {verdict}" + (f" ({dur})" if dur else ""))
               if phase:
                   print(f"phase: {one_line(phase, 200)}")
               if category:
@@ -271,9 +389,13 @@ jobs:
               headline = one_line(task_error or reason or f"E2E exited with verdict {verdict}", 300)
               if phase and not task_error:
                   headline = f"{one_line(phase, 100)}: {headline}"
-              loc = f"file={esc_prop(app_path)}" if app_path.startswith("Apps/") else ""
               prefix = f"::error {loc}::" if loc else "::error::"
               print(prefix + esc_data(headline))
+          else:
+              prefix = f"::notice {loc}::" if loc else "::notice::"
+              header = f"PASS ({dur})" if dur else "PASS"
+              msg = f"{header}: verified {', '.join(notice_parts)}" if notice_parts else f"{header}: lifecycle check passed"
+              print(prefix + esc_data(one_line(msg, 300)))
           PY
       - name: Upload lifecycle evidence
         if: ${{ always() && steps.paths.outcome == 'success' }}
