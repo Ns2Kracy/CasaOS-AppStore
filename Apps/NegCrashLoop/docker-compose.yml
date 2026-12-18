@@ -1,0 +1,28 @@
+name: neg-crash-loop
+x-casaos:
+  id: io.zimaos.e2e.neg-crash-loop
+  version: "1.0.0"
+  architectures:
+    - amd64
+    - arm64
+  author: ZimaOS E2E
+  developer: ZimaOS E2E
+  category: Utilities
+  main: web
+  title:
+    en_us: E2E Negative Crash Loop
+  tagline:
+    en_us: Synthetic negative test whose container exits immediately.
+  description:
+    en_us: Disposable Compose fixture exiting non-zero on startup to verify E2E readiness failure detection and cleanup.
+  scheme: http
+  port_map: "8080"
+  index: /
+services:
+  web:
+    image: alpine:3.20
+    command: ["sh", "-c", "echo e2e-intentional-crash >&2; exit 1"]
+    restart: unless-stopped
+    ports:
+      - target: 8080
+        protocol: tcp

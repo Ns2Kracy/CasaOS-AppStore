@@ -1,0 +1,28 @@
+name: neg-broken-ui
+x-casaos:
+  id: io.zimaos.e2e.neg-broken-ui
+  version: "1.0.0"
+  architectures:
+    - amd64
+    - arm64
+  author: ZimaOS E2E
+  developer: ZimaOS E2E
+  category: Utilities
+  main: web
+  title:
+    en_us: E2E Negative Broken UI
+  tagline:
+    en_us: Synthetic negative test running without listening on its declared UI port.
+  description:
+    en_us: Disposable Compose fixture that stays running while nothing listens on port 18999 to verify browser UI failure detection.
+  scheme: http
+  port_map: "18999"
+  index: /
+services:
+  web:
+    image: alpine:3.20
+    command: ["sh", "-c", "while true; do sleep 3600; done"]
+    restart: unless-stopped
+    ports:
+      - target: 18999
+        protocol: tcp
