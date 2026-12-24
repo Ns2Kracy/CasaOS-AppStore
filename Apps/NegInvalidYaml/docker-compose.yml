@@ -1,0 +1,6 @@
+name: neg-invalid-yaml
+services:
+  web:
+    image: nginx:1.28-alpine
+    ports:
+      - [80:80
